@@ -23,8 +23,11 @@ from pos_next.perf import StepTimer
 from pos_next.tests.invoice_fixtures import (
 	QueryCounter,
 	build_invoice,
+	create_pos_profile,
 	create_stocked_items,
 	fingerprint,
+	other_connection,
+	remove_committed_sync_rows_after_class,
 )
 
 LARGE_INVOICE_LINES = 60
@@ -34,17 +37,8 @@ MAX_QUERIES_PER_LINE = 90
 
 
 def _find_pos_profile(require_sales_persons: bool = False):
-	from pos_next.pos_next.utils.sales_person_commission import sales_persons_enabled
-
-	for name in frappe.get_all("POS Profile", filters={"disabled": 0}, pluck="name"):
-		profile = frappe.get_doc("POS Profile", name)
-		has_cash = any(p.mode_of_payment == "Cash" for p in profile.payments)
-		if not (profile.warehouse and profile.customer and has_cash):
-			continue
-		if require_sales_persons and not sales_persons_enabled(profile.name):
-			continue
-		return profile
-	return None
+	"""The POS Profile the tests sell through: created by the test, never one found on the site."""
+	return create_pos_profile(enable_sales_persons="Required" if require_sales_persons else "Disabled")
 
 
 class _SubmitPathBase(FrappeTestCase):
@@ -53,13 +47,9 @@ class _SubmitPathBase(FrappeTestCase):
 		super().setUpClass()
 		frappe.set_user("Administrator")
 		cls.profile = _find_pos_profile()
-		if not cls.profile:
-			return
 		cls.items = create_stocked_items(cls.profile, LARGE_INVOICE_LINES)
 
 	def setUp(self):
-		if not self.profile:
-			self.skipTest("No POS Profile with warehouse, customer and Cash payment on this site")
 		frappe.set_user("Administrator")
 
 	def _draft(self, lines, request_id=None):
@@ -159,8 +149,6 @@ class TestInvoiceSubmitPath(_SubmitPathBase):
 		from pos_next.pos_next.utils.sales_person_commission import sales_persons_enabled
 
 		profile = _find_pos_profile(require_sales_persons=True)
-		if not profile:
-			self.skipTest("No POS Profile with Sales Persons enabled on this site")
 
 		items = create_stocked_items(profile, 3, prefix="_BENCH-SP-ITEM")
 		data = build_invoice(profile, items, 3)
@@ -173,14 +161,16 @@ class TestInvoiceSubmitPath(_SubmitPathBase):
 			invoices.update_invoice(json.dumps(data))
 		self.assertIn("Sales Person", str(ctx.exception))
 
-	def test_malformed_request_ids_are_ignored(self):
+	def test_malformed_request_ids_are_ignored_and_over_long_ones_rejected(self):
 		clean = invoices._clean_client_request_id
 		self.assertEqual(clean("  abc  "), "abc")
 		self.assertIsNone(clean(None))
 		self.assertIsNone(clean(""))
 		self.assertIsNone(clean(123))
 		self.assertIsNone(clean({"a": 1}))
-		self.assertIsNone(clean("x" * (invoices.CLIENT_REQUEST_ID_MAX_LENGTH + 1)))
+		# An over-long key used to be ignored, which silently switched duplicate protection off
+		with self.assertRaises(frappe.ValidationError):
+			clean("x" * (invoices.CLIENT_REQUEST_ID_MAX_LENGTH + 1))
 
 	def test_request_id_lookup_does_not_take_gap_lock(self):
 		with patch.object(frappe.db, "get_value", wraps=frappe.db.get_value) as get_value:
@@ -244,12 +234,12 @@ class TestRepeatedItemDetailPass(_SubmitPathBase):
 class TestRetryKeyLookup(FrappeTestCase):
 	"""Concurrent / overlapping requests with the same key (offline_id or client_request_id)."""
 
-	def _other_connection(self):
-		import pymysql
-
-		conn = pymysql.connect(**frappe.db.get_connection_settings())
-		conn.autocommit(True)
-		return conn
+	@classmethod
+	def setUpClass(cls):
+		cls.committed_rows = remove_committed_sync_rows_after_class(
+			cls
+		)  # before super: runs after Frappe's rollback
+		super().setUpClass()
 
 	def test_row_committed_after_our_snapshot_is_found_not_reported_missing(self):
 		"""The reported bug: 'Offline Invoice Sync <name> not found' on an overlapping retry.
@@ -262,7 +252,8 @@ class TestRetryKeyLookup(FrappeTestCase):
 
 		frappe.db.sql("select count(*) from `tabItem`")  # take this transaction's snapshot
 		key, name = "pos_online_test-snapshot-1", "benchsnap0001"
-		other = self._other_connection()
+		self.committed_rows.append(name)
+		other = other_connection()
 		try:
 			with other.cursor() as cur:
 				cur.execute(
@@ -276,9 +267,6 @@ class TestRetryKeyLookup(FrappeTestCase):
 			self.assertFalse(result["already_synced"])
 			self.assertEqual(frappe.db.get_value("Offline Invoice Sync", name, "status"), "Pending")
 		finally:
-			frappe.db.rollback()
-			with other.cursor() as cur:
-				cur.execute("delete from `tabOffline Invoice Sync` where name = %s", (name,))
 			other.close()
 
 	def test_synced_invoice_is_read_with_a_current_read(self):
@@ -331,12 +319,24 @@ class CommitCalled(BaseException):
 class TestCouponUsageInSubmit(_SubmitPathBase):
 	"""A coupon sale must not commit mid-request or leave the retry key stuck."""
 
-	COUPON = "ANAS"
+	COUPON = "PNXTTESTCOUPON"
 
 	def setUp(self):
 		super().setUp()
 		if not frappe.db.exists("POS Coupon", {"coupon_code": self.COUPON}):
-			self.skipTest("POS Coupon ANAS not present on this site")
+			frappe.get_doc(
+				{
+					"doctype": "POS Coupon",
+					"coupon_name": "_PNXT test coupon",
+					"coupon_code": self.COUPON,
+					"coupon_type": "Promotional",
+					"company": self.profile.company,
+					"discount_type": "Percentage",
+					"discount_percentage": 5,
+					"apply_on": "Grand Total",
+					"maximum_use": 1000,
+				}
+			).insert(ignore_permissions=True)
 
 	def _used(self):
 		return frappe.db.get_value("POS Coupon", {"coupon_code": self.COUPON}, "used") or 0
@@ -866,13 +866,13 @@ class TestItemDetailsStayInsideTheSave(_SubmitPathBase):
 
 
 class TestSubmitWithAVanishedDraft(_SubmitPathBase):
-	"""The cashier screen reuses the draft of an unchanged cart when the payment is retried.
+	"""A draft that was removed meanwhile (cleanup of old drafts, an administrator).
 
-	If that draft was removed meanwhile (cleanup of old drafts, an administrator), the submit must
-	create a fresh one instead of failing on the stale name.
+	A cart that names it is built again from the cart. A bare name has nothing to build from: the
+	server says so, and the cashier screen makes the draft again (see useInvoice.js).
 	"""
 
-	def test_submit_recreates_a_deleted_draft_instead_of_failing(self):
+	def test_submit_recreates_a_deleted_draft_from_the_cart_instead_of_failing(self):
 		marker = "_BENCHC-vanished-draft"
 		data = build_invoice(self.profile, self.items, 3)
 		data["po_no"] = marker
@@ -880,12 +880,28 @@ class TestSubmitWithAVanishedDraft(_SubmitPathBase):
 		frappe.delete_doc("Sales Invoice", draft["name"], force=1, ignore_permissions=True)
 		self.assertFalse(frappe.db.exists("Sales Invoice", draft["name"]))
 
-		result = self._submit(draft, {"client_request_id": "pos_online_test-vanished"})
+		result = invoices.submit_invoice(
+			invoice=json.dumps({**data, "name": draft["name"]}),
+			data=json.dumps({"client_request_id": "pos_online_test-vanished"}),
+		)
 
 		self.assertEqual(frappe.db.get_value("Sales Invoice", result["name"], "docstatus"), 1)
 		self.assertEqual(frappe.db.count("Sales Invoice", {"po_no": marker, "docstatus": 1}), 1)
 		self.assertEqual(
 			frappe.db.count("Stock Ledger Entry", {"voucher_no": result["name"], "is_cancelled": 0}), 3
+		)
+
+	def test_a_bare_name_with_no_draft_is_a_clear_error_and_nothing_is_created(self):
+		draft = invoices.update_invoice(json.dumps(build_invoice(self.profile, self.items, 3)))
+		frappe.delete_doc("Sales Invoice", draft["name"], force=1, ignore_permissions=True)
+		before = frappe.db.count("Sales Invoice")
+
+		with self.assertRaises(frappe.DoesNotExistError):
+			self._submit(draft, {"client_request_id": "pos_online_test-vanished-bare"})
+
+		self.assertEqual(frappe.db.count("Sales Invoice"), before)
+		self.assertFalse(
+			frappe.db.exists("Offline Invoice Sync", {"offline_id": "pos_online_test-vanished-bare"})
 		)
 
 

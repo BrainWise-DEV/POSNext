@@ -7,11 +7,17 @@ import { shiftState } from "@/composables/useShift";
 import { SKIPPED, SkipIfBusyMutex } from "@/utils/mutex";
 import { call } from "@/utils/apiWrapper";
 import { logger } from "@/utils/logger";
-import { roundCurrency } from "@/utils/currency";
+import { formatCurrency, roundCurrency } from "@/utils/currency";
 import { fnfLockedDiscountAmount } from "@/utils/friendsAndFamily";
 import { preCouponLineDiscount } from "@/utils/couponLines";
-import { createSubmitRequestTracker, isSubmitTimeoutError } from "@/utils/submitRequestId";
-import { classifyCheckoutError } from "@/utils/checkoutErrors";
+import { checkoutAttempts } from "@/utils/checkoutAttempts";
+import { checkoutGuardName, currentUserId } from "@/utils/checkoutTabGuard";
+import {
+	checkoutKeyPayload,
+	createSubmitRequestTracker,
+	isSubmitTimeoutError,
+} from "@/utils/submitRequestId";
+import { classifyCheckoutError, isSyncInProgress } from "@/utils/checkoutErrors";
 import { retryOnDeadlock } from "@/utils/retryOnDeadlock";
 import { recoverTimedOutSubmit } from "@/utils/submitTimeoutRecovery";
 
@@ -96,17 +102,6 @@ export function useInvoice() {
 		},
 	});
 
-	const validateCartItemsResource = createResource({
-		url: "pos_next.api.invoices.validate_cart_items",
-		makeParams({ items, pos_profile }) {
-			return {
-				items: JSON.stringify(items),
-				pos_profile: pos_profile,
-			};
-		},
-		auto: false,
-	});
-
 	const applyOffersResource = createResource({
 		url: promoApi.applyOffers(),
 		makeParams({ invoice_data, selected_offers }) {
@@ -184,11 +179,6 @@ export function useInvoice() {
 		makeParams({ pos_profile }) {
 			return { pos_profile };
 		},
-		auto: false,
-	});
-
-	const cleanupDraftsResource = createResource({
-		url: "pos_next.api.invoices.cleanup_old_drafts",
 		auto: false,
 	});
 
@@ -893,35 +883,6 @@ export function useInvoice() {
 		}
 	}
 
-	async function validateStock() {
-		/**
-		 * Validate stock availability before submission
-		 * Returns array of errors if stock is insufficient
-		 */
-		// Use toRaw() to ensure we get current, non-reactive values (prevents stale cached quantities)
-		const rawItems = toRaw(invoiceItems.value);
-
-		const items = rawItems.map((item) => ({
-			item_code: item.item_code,
-			qty: item.quantity,
-			warehouse: item.warehouse,
-			conversion_factor: item.conversion_factor || 1,
-			stock_qty: item.quantity * (item.conversion_factor || 1),
-			is_stock_item: item.is_stock_item !== false, // default to true
-		}));
-
-		try {
-			const result = await validateCartItemsResource.submit({
-				items: items,
-				pos_profile: posProfile.value,
-			});
-			return result || [];
-		} catch (error) {
-			console.error("Stock validation error:", error);
-			return [];
-		}
-	}
-
 	function serializeInvoicePayments(rawPayments) {
 		return rawPayments
 			.filter((payment) => !payment?.is_customer_credit)
@@ -1023,6 +984,32 @@ export function useInvoice() {
 		return result?.data || result;
 	}
 
+	/**
+	 * The server answered "this sale already exists" (or the recovery check found it). If the cart
+	 * was edited after an attempt under this key, that sale may be a different basket than the one
+	 * on screen. Returns the error to show when the totals disagree, otherwise null.
+	 */
+	function mismatchWithExistingSale(existing) {
+		if (!submitRequests.edited()) return null;
+		const existingTotal = Number(existing?.grand_total);
+		if (!Number.isFinite(existingTotal)) return null;
+		const cartTotal = grandTotal.value;
+		if (Math.abs(roundCurrency(existingTotal) - roundCurrency(cartTotal)) < 0.005) {
+			log.warn("An edited cart matched the earlier sale by total", { name: existing.name });
+			return null;
+		}
+		const error = new Error(
+			`Invoice ${existing.name} (total ${formatCurrency(
+				existingTotal
+			)}) was already created from an earlier attempt of this sale, but the cart now totals ${formatCurrency(
+				cartTotal
+			)}. Check Invoice History. If that invoice is correct, clear the cart. If it is not, cancel it there and press pay again.`
+		);
+		error.duplicateMismatch = true;
+		error.existingInvoice = existing.name;
+		return error;
+	}
+
 	async function submitInvoice(
 		targetDoctype = "Sales Invoice",
 		deliveryDate = null,
@@ -1046,7 +1033,7 @@ export function useInvoice() {
 		 */
 		// Set once the cashier has been told this attempt timed out: the request may still
 		// finish later, and must then leave the (possibly new) cart and guard alone.
-		const attempt = { abandoned: false };
+		const attempt = { abandoned: false, key: null, summary: null };
 		return await submitGate
 			.run(async () => {
 				// Check if already submitting (belt and suspenders with mutex)
@@ -1121,52 +1108,95 @@ export function useInvoice() {
 
 					// Same payload => same key, so a retry after a client timeout is
 					// de-duplicated by the server instead of creating a second invoice.
-					submitData.client_request_id = submitRequests.idFor({
-						invoiceData,
-						submitData: { ...submitData, client_request_id: undefined },
+					submitData.client_request_id = submitRequests.idFor(
+						checkoutKeyPayload(invoiceData, submitData)
+					);
+					attempt.key = submitData.client_request_id;
+					// Not part of the fingerprint above: it is derived from it. The server uses it to
+					// give this cart one draft, however many times the request arrives.
+					invoiceData.draft_key = submitRequests.draftKey();
+					attempt.summary = {
+						posProfile: posProfile.value,
+						total: grandTotal.value,
+						itemCount: rawItems.length,
+						customer: resolveCustomerName(),
+						doctype: targetDoctype,
+						guardName: checkoutGuardName({
+							posProfile: posProfile.value,
+							user: currentUserId(),
+							shift: posOpeningShift.value,
+						}),
+					};
+					// Written BEFORE the request: if this tab dies mid-sale, the next page still
+					// knows which key to ask the server about. While this tab (or any live tab)
+					// holds the checkout slot the banner leaves it alone.
+					checkoutAttempts.record({
+						key: attempt.key,
+						...attempt.summary,
+						inFlight: true,
 					});
 
-					// A retry of the SAME unchanged cart (same key) reuses the draft the first attempt
-					// created: no second draft, no second invoice-number lock. If that draft has gone,
-					// or the sale was already completed, the server copes (see submit_invoice).
-					let invoiceDoc = submitRequests.draft();
-					if (invoiceDoc) {
-						log.info("Reusing the draft of the previous attempt", {
-							name: invoiceDoc.name,
-						});
-					} else {
+					// The draft of this cart: its name and totals come back, never the document. Each press of
+					// Pay on the same unchanged cart (same key) reuses the draft of the first attempt: no second
+					// draft, no second invoice-number lock.
+					const createDraft = async () => {
 						const draftInvoice = await retryOnDeadlock(
 							() => updateInvoiceResource.submit({ data: invoiceData }),
 							{ onRetry: logDeadlockRetry }
 						);
 
-						invoiceDoc = draftInvoice;
-						if (
+						const draft =
 							draftInvoice &&
 							typeof draftInvoice === "object" &&
 							"data" in draftInvoice
-						) {
-							invoiceDoc = draftInvoice.data;
-						}
-
-						if (!invoiceDoc || !invoiceDoc.name) {
+								? draftInvoice.data
+								: draftInvoice;
+						if (!draft || !draft.name) {
 							throw new Error(
 								"Failed to create draft invoice - no invoice name returned"
 							);
 						}
 
-						submitRequests.rememberDraft(invoiceDoc);
-					}
+						submitRequests.rememberDraft(draft);
+						return draft;
+					};
 
-					try {
-						const result = await retryOnDeadlock(
+					// The server loads the draft by name: that name is all it is sent
+					const submitDraft = (draft) =>
+						retryOnDeadlock(
 							() =>
 								submitInvoiceResource.submit({
-									invoice: invoiceDoc,
+									invoice: { doctype: targetDoctype, name: draft.name },
 									data: submitData,
 								}),
 							{ onRetry: logDeadlockRetry }
 						);
+
+					let invoiceDoc = submitRequests.draft();
+					const reusedDraft = Boolean(invoiceDoc);
+					if (reusedDraft) {
+						log.info("Reusing the draft of the previous attempt", {
+							name: invoiceDoc.name,
+						});
+					} else {
+						invoiceDoc = await createDraft();
+					}
+
+					try {
+						let result;
+						try {
+							result = await submitDraft(invoiceDoc);
+						} catch (error) {
+							// A remembered draft may have been deleted since:
+							// make it again from the cart, once, and submit that, under the same key
+							const type = error?.exc_type || submitInvoiceResource.error?.exc_type;
+							if (!reusedDraft || type !== "DoesNotExistError") throw error;
+							log.warn("The remembered draft is gone; creating it again", {
+								name: invoiceDoc.name,
+							});
+							invoiceDoc = await createDraft();
+							result = await submitDraft(invoiceDoc);
+						}
 
 						// Check if resource has error (frappe-ui pattern)
 						if (submitInvoiceResource.error) {
@@ -1185,9 +1215,18 @@ export function useInvoice() {
 							throw detailedError;
 						}
 
+						// The sale exists, whether or not this screen still waits for it: an earlier
+						// attempt with this key that was left "unknown" is now settled.
+						checkoutAttempts.settle(attempt.key);
+						// "Duplicate prevented" after the cart was edited: that sale may be a different
+						// basket. Keep the cart and the key; the cashier decides.
+						if (result?.duplicate_prevented) {
+							const mismatch = mismatchWithExistingSale(result);
+							if (mismatch) throw mismatch;
+						}
 						if (!attempt.abandoned) {
 							submitRequests.reset();
-							resetInvoice();
+							resetInvoice({ refreshCustomer: false });
 						}
 						return result;
 					} catch (error) {
@@ -1237,36 +1276,63 @@ export function useInvoice() {
 			})
 			.then((outcome) => (outcome === SKIPPED ? null : outcome))
 			.catch(async (error) => {
-				const { kind } = classifyCheckoutError(error);
+				const { kind, outcome } = classifyCheckoutError(error);
 				if (kind !== "other") log.warn("Checkout failed", { kind, type: error?.exc_type });
-				if (!isSubmitTimeoutError(error)) throw error;
+				// Only an UNKNOWN outcome needs the server asked. A server error with an exception
+				// type was rolled back (nothing to recover); an error raised by this screen never
+				// reached the server.
+				if (outcome !== "unknown") {
+					// A refusal that carries an exception type means this request did not commit,
+					// except "still being processed": then the FIRST request may yet commit.
+					if (outcome === "rolled_back" && !isSyncInProgress(error)) {
+						checkoutAttempts.settle(attempt.key);
+					}
+					throw error;
+				}
 
-				// The gate gave up, but the first request keeps running on the server.
-				// Release the guard so the cashier is never stuck, then find out whether
-				// the sale was in fact completed.
-				attempt.abandoned = true;
-				isSubmitting.value = false;
-				const requestId = submitRequests.current();
-				log.warn("Invoice submit timed out client-side; checking the server", {
-					requestId,
-				});
+				const timedOut = isSubmitTimeoutError(error);
+				if (timedOut) {
+					// The gate gave up, but the first request keeps running on the server.
+					// Release the guard so the cashier is never stuck.
+					attempt.abandoned = true;
+					isSubmitting.value = false;
+				}
+				const requestId = attempt.key || submitRequests.current();
+				log.warn("Checkout outcome unknown; checking the server", { requestId, kind });
 
-				const recovered = await recoverTimedOutSubmit(requestId, {
-					check: (id) =>
-						call("pos_next.api.invoices.check_offline_invoice_synced", {
-							offline_id: id,
-						}),
-				});
+				// Offline, the server cannot be asked. The key stays, so a retry is still safe.
+				const recovered = isOffline()
+					? null
+					: await recoverTimedOutSubmit(requestId, {
+							check: (id) =>
+								call("pos_next.api.invoices.check_offline_invoice_synced", {
+									offline_id: id,
+								}),
+					  });
 				if (recovered) {
+					checkoutAttempts.settle(requestId);
+					const mismatch = mismatchWithExistingSale(recovered);
+					if (mismatch) throw mismatch;
 					submitRequests.reset();
-					resetInvoice();
+					resetInvoice({ refreshCustomer: false });
 					return recovered;
 				}
 
-				// Not found yet. Retrying is safe: the same key makes the server return
-				// the invoice if it completes, rather than creating a second one.
-				error.timeoutUnresolved = true;
-				error.message = `${error.message}. The sale may still be processing on the server: check Invoice History before retrying. Retrying will not create a duplicate.`;
+				// Not found (yet). Pressing pay again with the SAME cart is safe: the same key makes
+				// the server return the invoice if it completes, rather than creating a second one.
+				// An edited cart is a different sale and is not covered by that promise.
+				error.outcomeUnknown = true;
+				if (timedOut) error.timeoutUnresolved = true;
+				// Remember it beyond this page: a reload or a restart must not lose the fact that this
+				// sale may exist. Never waits for the browser's storage and never fails the checkout.
+				if (requestId && attempt.summary) {
+					checkoutAttempts.record({
+						key: requestId,
+						...attempt.summary,
+						inFlight: false,
+					});
+				}
+				error.message = `${error.message}. The sale may still be processing on the server: check Invoice History before retrying. Pressing pay again with the same cart will not create a duplicate.`;
 				throw error;
 			}); // End of submitGate.run
 	}
@@ -1324,7 +1390,11 @@ export function useInvoice() {
 	 * Resets the invoice to a clean state.
 	 * If a POS Profile is active and has a default customer, it will be pre-selected.
 	 */
-	function resetInvoice() {
+	/**
+	 * @param {{ refreshCustomer?: boolean }} [options] A completed sale passes false: the screen
+	 *   clears the cart right after, which reloads the default customer once.
+	 */
+	function resetInvoice({ refreshCustomer = true } = {}) {
 		// A cleared or completed cart ends the checkout in progress: its retry key and its draft must
 		// not be inherited by a later, identical-looking cart.
 		submitRequests.reset();
@@ -1340,7 +1410,7 @@ export function useInvoice() {
 		_cachedTotalPaid.value = 0;
 
 		// Set default customer from POS Profile if available
-		setDefaultCustomer();
+		if (refreshCustomer) setDefaultCustomer();
 	}
 
 	/**
@@ -1351,6 +1421,9 @@ export function useInvoice() {
 	 *   Default true restores serials for abandoned / cleared carts.
 	 */
 	async function clearCart({ returnSerials = true } = {}) {
+		// A cleared cart ends the checkout in progress: its key and draft must not be inherited by a
+		// later cart that happens to look the same.
+		submitRequests.reset();
 		// Return serials only when the cart is abandoned — not after a successful sale
 		if (returnSerials) {
 			for (const item of invoiceItems.value) {
@@ -1373,20 +1446,6 @@ export function useInvoice() {
 
 		// Set default customer from POS Profile if available
 		setDefaultCustomer();
-
-		// Cleanup old draft invoices (older than 1 hour) in background
-		// Skip if offline to avoid network errors
-		if (!isOffline()) {
-			try {
-				await cleanupDraftsResource.submit({
-					pos_profile: posProfile.value,
-					max_age_hours: 1,
-				});
-			} catch (error) {
-				// Silent fail - don't block cart clearing
-				console.warn("Failed to cleanup old drafts:", error);
-			}
-		}
 	}
 
 	async function loadTaxRules(profileName, posSettings = null) {
@@ -1464,7 +1523,6 @@ export function useInvoice() {
 		addPayment,
 		removePayment,
 		updatePayment,
-		validateStock,
 		saveDraft,
 		submitInvoice,
 		resetInvoice,
@@ -1480,7 +1538,6 @@ export function useInvoice() {
 		// Resources
 		updateInvoiceResource,
 		submitInvoiceResource,
-		validateCartItemsResource,
 		applyOffersResource,
 		getItemDetailsResource,
 		getTaxesResource,
