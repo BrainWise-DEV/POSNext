@@ -35,7 +35,7 @@ from erpnext.stock.doctype.stock_entry.test_stock_entry import make_stock_entry
 from frappe.tests.utils import FrappeTestCase
 from frappe.utils import add_days, flt, nowdate
 
-import pos_next  # noqa: F401 — ensure app hooks load.
+import pos_next
 from pos_next.api.invoices import apply_offers, submit_invoice, update_invoice
 
 ITEM_A = "_PNXT_TEST_ITEM_A"  # Standard Selling: 50
@@ -89,59 +89,44 @@ def _resolve_cost_center(company):
 	)
 
 
+TEST_MODE_OF_PAYMENT = "_PNXT_TEST_CASH"
+
+
 def _resolve_mode_of_payment(company):
-	"""Find a Mode of Payment with an account configured for `company`.
+	"""A plain cash Mode of Payment, with an account for `company`, created by the test itself.
 
-	On a fresh CI test_site, no Mode of Payment Account rows exist by default,
-	so we wire one up for Cash pointing at the company's default cash account.
+	Never one found on the site: whichever mode happens to have an account there may be a wallet
+	(which debits a balance the test never funded) or lack an account for this company.
 	"""
-	# Already-configured mode for this company wins
-	mop_with_account = frappe.db.sql(
-		"""
-		SELECT DISTINCT parent FROM `tabMode of Payment Account`
-		WHERE company = %s LIMIT 1
-		""",
-		(company,),
-	)
-	if mop_with_account:
-		return mop_with_account[0][0]
-
-	# Wire up Cash → company's default cash account
-	if not frappe.db.exists("Mode of Payment", "Cash"):
+	if not frappe.db.exists("Mode of Payment", TEST_MODE_OF_PAYMENT):
 		frappe.get_doc(
 			{
 				"doctype": "Mode of Payment",
-				"mode_of_payment": "Cash",
+				"mode_of_payment": TEST_MODE_OF_PAYMENT,
 				"type": "Cash",
 				"enabled": 1,
+				"is_wallet_payment": 0,
 			}
 		).insert(ignore_permissions=True)
 
-	default_cash_account = frappe.get_cached_value("Company", company, "default_cash_account")
-	if not default_cash_account:
-		# Find any cash-type account for the company
-		default_cash_account = frappe.db.get_value(
-			"Account",
-			{"company": company, "account_type": "Cash", "is_group": 0},
-			"name",
-			order_by="creation asc",
+	mode = frappe.get_doc("Mode of Payment", TEST_MODE_OF_PAYMENT)
+	if not any(row.company == company for row in mode.accounts):
+		account = (
+			frappe.get_cached_value("Company", company, "default_cash_account")
+			# a cash-type account, else any leaf account of the company
+			or frappe.db.get_value(
+				"Account",
+				{"company": company, "account_type": "Cash", "is_group": 0},
+				"name",
+				order_by="creation asc",
+			)
+			or frappe.db.get_value(
+				"Account", {"company": company, "is_group": 0}, "name", order_by="creation asc"
+			)
 		)
-	if not default_cash_account:
-		# Last resort: any non-group leaf account on the company
-		default_cash_account = frappe.db.get_value(
-			"Account",
-			{"company": company, "is_group": 0},
-			"name",
-			order_by="creation asc",
-		)
-
-	mop_doc = frappe.get_doc("Mode of Payment", "Cash")
-	mop_doc.append(
-		"accounts",
-		{"company": company, "default_account": default_cash_account},
-	)
-	mop_doc.save(ignore_permissions=True)
-	return "Cash"
+		mode.append("accounts", {"company": company, "default_account": account})
+		mode.save(ignore_permissions=True)
+	return TEST_MODE_OF_PAYMENT
 
 
 def _resolve_item_group():
@@ -216,18 +201,13 @@ def _ensure_test_items(company, warehouse, price_list):
 			or 0
 		)
 		if current < 50:
-			try:
-				make_stock_entry(
-					item_code=item_code,
-					target=warehouse,
-					qty=100,
-					rate=ITEM_PRICES[item_code] / 2,
-					company=company,
-				)
-			except Exception:
-				# Stock entry failure shouldn't abort the test setup; the
-				# individual test will surface the real cause.
-				frappe.db.rollback()
+			make_stock_entry(
+				item_code=item_code,
+				target=warehouse,
+				qty=100,
+				rate=ITEM_PRICES[item_code] / 2,
+				company=company,
+			)
 
 
 def _resolve_customer_group():
@@ -511,23 +491,15 @@ class TestPromotions(FrappeTestCase):
 		# surfaced where they're actually consumed.
 		cls.ctx = _ctx()
 
-	def tearDown(self):
-		"""Disable any test pricing rule created during this test method.
+	def setUp(self):
+		super().setUp()
+		# Each test's rules and invoices are undone after it, so a rule made by one test is never
+		# active in the next (no commit: the framework rolls the class back at the end)
+		frappe.db.savepoint("promotions_test")
 
-		We disable rather than delete so we don't churn Pricing Rule history
-		(disabled rules are skipped by the engine, which is what we want).
-		"""
+	def tearDown(self):
+		frappe.db.rollback(save_point="promotions_test")
 		super().tearDown()
-		for rule_name in frappe.get_all(
-			"Pricing Rule",
-			filters={"title": ["like", "_PNXT_TEST_%"]},
-			pluck="name",
-		):
-			try:
-				frappe.db.set_value("Pricing Rule", rule_name, "disable", 1)
-			except Exception:
-				pass
-		frappe.db.commit()
 
 	# -------------------------------------------------------------------
 	# Main offer types (the 7 from the matrix)
