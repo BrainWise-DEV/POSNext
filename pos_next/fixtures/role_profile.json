@@ -1,0 +1,29 @@
+[
+ {
+  "docstatus": 0,
+  "doctype": "Role Profile",
+  "modified": "2026-11-30 14:00:00",
+  "name": "POSNext Cashier",
+  "role_profile": "POSNext Cashier",
+  "roles": [
+   {
+    "parent": "POSNext Cashier",
+    "parentfield": "roles",
+    "parenttype": "Role Profile",
+    "role": "POSNext Cashier"
+   },
+   {
+    "parent": "POSNext Cashier",
+    "parentfield": "roles",
+    "parenttype": "Role Profile",
+    "role": "POS User"
+   },
+   {
+    "parent": "POSNext Cashier",
+    "parentfield": "roles",
+    "parenttype": "Role Profile",
+    "role": "Customer"
+   }
+  ]
+ }
+]

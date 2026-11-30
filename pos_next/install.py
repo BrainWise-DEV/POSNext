@@ -11,9 +11,11 @@ The fixtures are defined in hooks.py and synced automatically during install/mig
 This module handles post-fixture tasks like setting defaults and clearing cache.
 """
 
+import json
 import logging
 
 import frappe
+from frappe.permissions import setup_custom_perms
 
 # Configure logger
 logger = logging.getLogger(__name__)
@@ -23,6 +25,8 @@ def after_install():
 	"""Hook that runs after app installation"""
 	try:
 		log_message("POS Next: Running post-install setup", level="info")
+
+		keep_standard_permissions()
 
 		# Setup default print format for POS Profiles
 		setup_default_print_format()
@@ -61,6 +65,39 @@ def after_migrate():
 		frappe.log_error(title="POS Next Migration Error", message=frappe.get_traceback())
 		log_message(f"POS Next: Migration error - {e!s}", level="error")
 		raise
+
+
+def fixture_permission_rows() -> list[dict]:
+	"""The rules of the Custom DocPerm fixture."""
+	path = frappe.get_app_path("pos_next", "fixtures", "custom_docperm.json")
+	with open(path) as fixture:
+		return json.load(fixture)
+
+
+def keep_standard_permissions():
+	"""Copy ERPNext's own permissions into Custom DocPerm for every doctype the fixture covers.
+
+	Frappe uses a doctype's Custom DocPerm rows instead of its standard ones, so on a site with no
+	custom permissions for one of them, a fixture row (the cashier's ``select`` on Batch, say) would
+	take the access away from every ERPNext role. Runs before the fixtures on install and on every
+	migrate. A doctype that already has custom permissions is left alone. A fixture row takes the
+	place of the standard rule of the same role and level, as Frappe allows only one of them.
+	"""
+	rows = fixture_permission_rows()
+	for doctype in sorted({row["parent"] for row in rows}):
+		if not setup_custom_perms(doctype):
+			continue
+		for row in rows:
+			if row["parent"] == doctype:
+				frappe.db.delete(
+					"Custom DocPerm",
+					{
+						"parent": doctype,
+						"role": row["role"],
+						"permlevel": row["permlevel"],
+						"if_owner": row["if_owner"],
+					},
+				)
 
 
 def setup_default_print_format(quiet=False):
