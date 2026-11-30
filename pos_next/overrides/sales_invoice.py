@@ -101,9 +101,13 @@ class CustomSalesInvoice(SalesInvoice):
 	def validate(self):
 		if cint(self.is_pos):
 			self._ensure_pos_customer()
+			self._stamp_customer_on_items()
+			self._payments_as_erpnext_stores_them()
 		super().validate()
-		# debit_to is set in ERPNext validate (set_missing_values / validate_debit_to_acc);
-		# POS clients do not send it, so this must run after super().
+
+	def before_save(self):
+		super().before_save()  # ERPNext sets each payment row's account here
+		# debit_to (set in validate) and the payment accounts are both final now: check what will be posted
 		if cint(self.is_pos):
 			self._validate_pos_payment_accounts()
 
@@ -159,6 +163,33 @@ class CustomSalesInvoice(SalesInvoice):
 		self.customer = customer
 		if not self.customer_name:
 			self.customer_name = frappe.db.get_value("Customer", customer, "customer_name")
+
+	def _payments_as_erpnext_stores_them(self):
+		"""Clients send money as positive amounts; a POS return stores its payments as negative ones.
+
+		ERPNext's own return builder (``make_return_doc``) turns the original positive payment into
+		``-1 * amount``, and ``verify_payment_amount_is_negative`` refuses a POS return with a positive
+		row. The direction comes from ``is_return``, so a client does not have to encode it. Everything
+		derived from the rows (paid amount, base amounts, outstanding, GL and ledger entries) is then
+		ERPNext's own calculation.
+		"""
+		if not self.is_return:
+			return
+		for payment in self.payments:
+			payment.amount = -abs(flt(payment.amount))
+
+	def _stamp_customer_on_items(self):
+		"""Put the invoice customer on every item row, when Sales Invoice Item has a Customer
+		accounting dimension, so item-level GL entries carry it.
+
+		Always overwrite: a draft re-saved with another customer would otherwise keep the previous one
+		on its rows.
+		"""
+		if not frappe.get_meta("Sales Invoice Item", cached=True).has_field("customer"):
+			return
+		for item in self.items:
+			if item.get("customer") != self.customer:
+				item.customer = self.customer
 
 	def make_pos_gl_entries(self, gl_entries):
 		"""

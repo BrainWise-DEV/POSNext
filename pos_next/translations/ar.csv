@@ -2069,3 +2069,8 @@ Points applied: {0}. Please pay remaining {1} with {2},تم خصم النقاط:
 "A customer with this email already exists.","يوجد عميل بهذا البريد الإلكتروني بالفعل.",""
 "Select this customer","اختيار هذا العميل",""
 "F&F {0}%","الأصدقاء والعائلة {0}%",""
+"Return {0} was already created from an earlier attempt, with a different total. Check Invoice History before creating another return.","تم إنشاء المرتجع {0} بالفعل من محاولة سابقة بإجمالي مختلف. راجع سجل الفواتير قبل إنشاء مرتجع آخر.",""
+"A sale of {0} at {1} may have been saved: the server did not answer. Check Invoice History before charging again. Pressing pay again with the same cart will not create a duplicate.","ربما تم حفظ عملية بيع بقيمة {0} في {1}: لم يصل رد من الخادم. راجع سجل الفواتير قبل تحصيل المبلغ مرة أخرى. الضغط على الدفع مرة أخرى بنفس السلة لن ينشئ فاتورة مكررة.",""
+"The earlier sale of {0} went through: invoice {1}.","تمت عملية البيع السابقة بقيمة {0}: الفاتورة {1}.",""
+"Check again","تحقق مرة أخرى",""
+"Another POS tab is completing a sale. Wait for it to finish, or close it, then press pay again.","هناك تبويب آخر لنقطة البيع يُكمل عملية بيع الآن. انتظر حتى ينتهي أو أغلقه، ثم اضغط على الدفع مرة أخرى.",""

@@ -224,7 +224,7 @@ class TestOfflineFlagWiring(unittest.TestCase):
 	def test_update_and_submit_mark_offline_payloads(self):
 		self.assertIn(
 			'invoice_doc.flags.pos_offline_sync = bool(data.get("offline_id"))',
-			inspect.getsource(invoices.update_invoice),
+			inspect.getsource(invoices._save_draft),
 		)
 		self.assertIn(
 			"invoice_doc.flags.pos_offline_sync = bool(offline_id)",
@@ -557,38 +557,34 @@ class TestEnsureInvoiceCustomer(unittest.TestCase):
 
 	def test_customer_checks_run_after_auto_create(self, _t):
 		"""S1: develop's auto-create must run before the customer is validated."""
-		source = inspect.getsource(invoices.update_invoice)
-		auto_create = source.index("Failed to create customer")
+		source = inspect.getsource(invoices._save_draft)
+		auto_create = source.index('"customer_type": "Individual"')  # the auto-create of a typed customer
 		self.assertLess(auto_create, source.index("_ensure_invoice_customer(invoice_doc, pos_profile)"))
-		self.assertLess(auto_create, source.index("_validate_customer_for_receivable_payments(invoice_doc)"))
-		self.assertLess(auto_create, source.index("_validate_payment_account_not_debit_to(invoice_doc)"))
 
 
 class TestItemCustomerDimension(unittest.TestCase):
+	"""CustomSalesInvoice._stamp_customer_on_items: runs from validate for POS invoices."""
+
 	def _doc(self, **kwargs):
-		kwargs.setdefault("doctype", "Sales Invoice")
-		kwargs.setdefault("is_pos", 1)
 		kwargs.setdefault("customer", "C-NEW")
 		kwargs.setdefault("items", [Row(customer="C-OLD"), Row(customer=None)])
 		return FakeDoc(**kwargs)
 
+	def _stamp(self, doc, has_customer_field=True):
+		from pos_next.overrides.sales_invoice import CustomSalesInvoice
+
+		meta = MagicMock(has_field=lambda f: has_customer_field)
+		with patch.object(frappe, "get_meta", return_value=meta):
+			CustomSalesInvoice._stamp_customer_on_items(doc)
+
 	def test_overwrites_stale_row_customer(self):
 		doc = self._doc()
-		with patch.object(frappe, "get_meta", return_value=MagicMock(has_field=lambda f: True)):
-			invoices._apply_pos_item_accounting_dimensions(doc)
+		self._stamp(doc)
 		self.assertEqual([r.customer for r in doc.items], ["C-NEW", "C-NEW"])
-
-	def test_non_pos_invoice_untouched(self):
-		doc = self._doc(is_pos=0)
-		with patch.object(frappe, "get_meta") as meta:
-			invoices._apply_pos_item_accounting_dimensions(doc)
-		meta.assert_not_called()
-		self.assertEqual(doc.items[0].customer, "C-OLD")
 
 	def test_missing_item_customer_field_untouched(self):
 		doc = self._doc()
-		with patch.object(frappe, "get_meta", return_value=MagicMock(has_field=lambda f: False)):
-			invoices._apply_pos_item_accounting_dimensions(doc)
+		self._stamp(doc, has_customer_field=False)
 		self.assertEqual(doc.items[0].customer, "C-OLD")
 
 
