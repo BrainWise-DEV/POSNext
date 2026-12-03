@@ -177,25 +177,32 @@ export const cacheItemsFromServer = async (posProfile) => {
 	}
 };
 
-// Load customers from server (returns data for worker to cache)
-export const cacheCustomersFromServer = async (posProfile) => {
+// Load a bounded page of customers from server for offline fallback (never dumps full customer table)
+const MAX_OFFLINE_CUSTOMERS = 50;
+
+export const cacheCustomersFromServer = async (posProfile, limit = MAX_OFFLINE_CUSTOMERS) => {
 	try {
-		console.log("Fetching customers from server...");
+		if (!posProfile) {
+			return { customers: [] };
+		}
+
+		const safeLimit = Math.min(Math.max(Number(limit) || MAX_OFFLINE_CUSTOMERS, 1), MAX_OFFLINE_CUSTOMERS);
+		console.log(`Fetching up to ${safeLimit} customers from server...`);
 
 		const response = await call("pos_next.api.customers.get_customers", {
 			pos_profile: posProfile,
-			start: 0,
-			limit: 0, // Get all customers
+			search_term: "",
+			limit: safeLimit,
 		});
 
-		if (response.message && Array.isArray(response.message)) {
-			const customers = response.message;
+		const customers = Array.isArray(response?.message)
+			? response.message
+			: Array.isArray(response)
+				? response
+				: [];
 
-			console.log(`Fetched ${customers.length} customers from server`);
-			return { customers };
-		}
-
-		return { customers: [] };
+		console.log(`Fetched ${customers.length} customers from server`);
+		return { customers };
 	} catch (error) {
 		console.error("Error fetching customers from server:", error);
 		throw error;
