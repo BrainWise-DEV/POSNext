@@ -8,6 +8,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt, get_datetime, nowdate, nowtime
 
+from pos_next.api.security import ensure_desk_user, ensure_pos_user
 from pos_next.api.utilities import get_wallet_payment_modes
 
 
@@ -210,6 +211,7 @@ def get_shift_history(filters=None, limit=25, offset=0, pos_profile=None):
 	Security: The session user restriction is always enforced server-side.
 	Clients cannot override it by passing filters.
 	"""
+	ensure_desk_user()
 	if not frappe.has_permission("POS Opening Shift", "read"):
 		frappe.throw(_("Insufficient permissions to view shift history"))
 
@@ -241,6 +243,7 @@ def get_shift_history(filters=None, limit=25, offset=0, pos_profile=None):
 			values["to_date"] = filters["to_date"]
 
 	if pos_profile:
+		ensure_pos_user(pos_profile)
 		conditions.append("os.pos_profile = %(pos_profile)s")
 		values["pos_profile"] = pos_profile
 
