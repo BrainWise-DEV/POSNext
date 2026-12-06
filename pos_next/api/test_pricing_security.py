@@ -351,3 +351,78 @@ class TestServerSidePricing(FrappeTestCase):
 				"ITEM-1", "Standard Selling", uom="Box", posting_date="2026-11-24"
 			)
 		self.assertEqual(rate, 120.0)
+
+	def test_transaction_level_pricing_rule_allows_authorized_additional_discount_and_rejects_excess(self):
+		txn_rule = frappe._dict(
+			name="TXN-10",
+			company="Test Co",
+			valid_from=None,
+			valid_upto=None,
+			applicable_for="",
+			customer=None,
+			customer_group=None,
+			territory=None,
+			coupon_code_based=0,
+			min_qty=0,
+			max_qty=0,
+			min_amt=100,
+			max_amt=0,
+			rate_or_discount="Discount Percentage",
+			discount_percentage=10,
+			discount_amount=0,
+		)
+
+		valid = _make_invoice_doc(
+			[{"item_code": "ITEM-1", "qty": 1, "rate": 130.0}],
+			additional_discount_percentage=10.0,
+			discount_amount=13.0,
+		)
+		with (
+			patch("pos_next.api.pricing.resolve_server_item_price", return_value=130.0),
+			patch("pos_next.api.pricing._has_active_friends_and_family_discount", return_value=0.0),
+			patch("pos_next.api.pricing.frappe.get_all", return_value=[txn_rule]),
+		):
+			pricing.enforce_server_side_pricing(
+				valid,
+				pos_profile="Main POS",
+				pos_profile_doc=self.profile_doc,
+				pos_settings_cache=self.strict_settings,
+			)
+
+		# Excess discount above the 10% transaction rule cap must be rejected
+		tampered = _make_invoice_doc(
+			[{"item_code": "ITEM-1", "qty": 1, "rate": 130.0}],
+			additional_discount_percentage=25.0,
+			discount_amount=32.5,
+		)
+		with (
+			patch("pos_next.api.pricing.resolve_server_item_price", return_value=130.0),
+			patch("pos_next.api.pricing._has_active_friends_and_family_discount", return_value=0.0),
+			patch("pos_next.api.pricing.frappe.get_all", return_value=[txn_rule]),
+		):
+			with self.assertRaises(frappe.ValidationError):
+				pricing.enforce_server_side_pricing(
+					tampered,
+					pos_profile="Main POS",
+					pos_profile_doc=self.profile_doc,
+					pos_settings_cache=self.strict_settings,
+				)
+
+		# Below min_amt threshold (50 < 100) must also be rejected
+		below_min = _make_invoice_doc(
+			[{"item_code": "ITEM-1", "qty": 1, "rate": 50.0}],
+			additional_discount_percentage=10.0,
+			discount_amount=5.0,
+		)
+		with (
+			patch("pos_next.api.pricing.resolve_server_item_price", return_value=50.0),
+			patch("pos_next.api.pricing._has_active_friends_and_family_discount", return_value=0.0),
+			patch("pos_next.api.pricing.frappe.get_all", return_value=[txn_rule]),
+		):
+			with self.assertRaises(frappe.ValidationError):
+				pricing.enforce_server_side_pricing(
+					below_min,
+					pos_profile="Main POS",
+					pos_profile_doc=self.profile_doc,
+					pos_settings_cache=self.strict_settings,
+				)
