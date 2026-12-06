@@ -2074,3 +2074,5 @@ Points applied: {0}. Please pay remaining {1} with {2},تم خصم النقاط:
 "The earlier sale of {0} went through: invoice {1}.","تمت عملية البيع السابقة بقيمة {0}: الفاتورة {1}.",""
 "Check again","تحقق مرة أخرى",""
 "Another POS tab is completing a sale. Wait for it to finish, or close it, then press pay again.","هناك تبويب آخر لنقطة البيع يُكمل عملية بيع الآن. انتظر حتى ينتهي أو أغلقه، ثم اضغط على الدفع مرة أخرى.",""
+"{0} customers found","تم العثور على {0} عميل",""
+"Searching customers...","جاري البحث عن العملاء...",""
