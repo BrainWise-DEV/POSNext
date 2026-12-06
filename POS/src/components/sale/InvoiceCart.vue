@@ -283,7 +283,7 @@
 								class="absolute inset-y-0 start-0 ps-3 flex items-center pointer-events-none"
 							>
 								<svg
-									v-if="customersLoaded"
+									v-if="!customersSearching"
 									class="w-4 h-4 text-gray-400"
 									fill="none"
 									stroke="currentColor"
@@ -302,7 +302,7 @@
 								></div>
 							</div>
 
-							<!-- Native Input for Instant Search -->
+							<!-- Native Input for Server-Backed Customer Search -->
 							<input
 								ref="customerSearchInputRef"
 								id="cart-customer-search"
@@ -314,7 +314,7 @@
 								type="text"
 								:placeholder="__('Search or add customer...')"
 								class="w-full h-10 ps-9 pe-3 text-xs border border-gray-200 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent shadow-sm transition-shadow"
-								:disabled="!customersLoaded"
+								:disabled="!posProfile"
 								@keydown="handleKeydown"
 								autocomplete="off"
 								:aria-label="__('Search customer in cart')"
@@ -471,6 +471,17 @@
 								</p>
 							</div>
 						</button>
+					</div>
+
+					<!-- Searching State -->
+					<div
+						v-else-if="customersSearching && customerSearch.trim().length >= 2"
+						class="px-2 py-2 text-center text-[11px] text-gray-500 flex items-center justify-center gap-1.5"
+					>
+						<div
+							class="animate-spin rounded-full h-3 w-3 border-b-2 border-blue-500"
+						></div>
+						<span>{{ __("Searching customers...") }}</span>
 					</div>
 
 					<!-- No Results + Create New Option -->
@@ -1913,9 +1924,10 @@ const customerSearch = ref(""); // Current search query
 const customerSearchContainer = ref(null); // Ref to search container for click-outside detection
 const customerSearchFocused = ref(false); // Track if search input is focused
 const customerSearchInputRef = ref(null); // Ref to the native search input element
-// Use Pinia store for allCustomers (shared with CustomerDialog, synced on customer creation)
-const allCustomers = computed(() => customerSearchStore.allCustomers);
-const customersLoaded = computed(() => customerSearchStore.allCustomers.length > 0);
+// Use Pinia store for server-backed customer search (shared with CustomerDialog)
+const customersSearching = computed(
+	() => customerSearchStore.searching || customerSearchStore.loading
+);
 const selectedIndex = ref(-1); // Keyboard navigation index for search results
 const availableGiftCards = ref([]); // Available gift cards for current customer
 const previousCustomer = ref(null); // Store previous customer for restore on blur
@@ -1946,10 +1958,19 @@ const cartSortContainer = ref(null);
  * This ensures customers are synced across all components (InvoiceCart, CustomerDialog).
  * New customers are immediately available after creation without page refresh.
  */
-// Load customers via the shared Pinia store (if not already loaded)
+// Load bounded initial customer suggestions via the shared Pinia store
 if (props.posProfile) {
 	customerSearchStore.loadAllCustomers(props.posProfile);
 }
+
+watch(
+	() => props.posProfile,
+	(newProfile) => {
+		if (newProfile) {
+			customerSearchStore.loadAllCustomers(newProfile);
+		}
+	}
+);
 
 // Load offers on component init (uses shared store method to prevent duplicate fetches)
 // ensureOffersFetched handles both online/offline cases and caching
@@ -2071,62 +2092,24 @@ watch(
 const appliedOfferCount = computed(() => (props.appliedOffers || []).length);
 
 /**
- * Pre-computed customer lookup map for O(1) access by ID.
- * Rebuilt when allCustomers changes.
- */
-const customerMap = computed(() => {
-	const map = new Map();
-	for (const cust of allCustomers.value) {
-		map.set(cust.name, cust);
-	}
-	return map;
-});
-
-/**
- * Instant customer search results with in-memory filtering.
+ * Customer search results backed by server-side search (or bounded offline cache when offline).
  *
- * Performs zero-latency filtering on the cached customer list.
- * Searches across customer_name, mobile_no, and customer ID.
- * Returns max 20 results to keep dropdown performant.
+ * - Focused with < 2 chars: shows bounded recent/frequent/initial suggestions (top 10)
+ * - >= 2 chars: shows debounced results returned by customerSearchStore from get_customers
  *
- * @returns {Array} Filtered customer objects matching search query
+ * @returns {Array} Customer objects matching search query
  */
 const customerResults = computed(() => {
-	const searchValue = customerSearch.value.trim().toLowerCase();
+	const searchValue = customerSearch.value.trim();
 
-	// When focused with no/short search term, show frequent customers (top 5)
 	if (searchValue.length < 2) {
 		if (customerSearchFocused.value) {
-			// Get frequent customer IDs from the store
-			// const frequentIds = customerSearchStore.frequentCustomers.slice(0, 5);
-			// if (frequentIds.length > 0) {
-			// 	const frequentCustomers = [];
-			// 	for (const id of frequentIds) {
-			// 		const cust = customerMap.value.get(id);
-			// 		if (cust) frequentCustomers.push(cust);
-			// 	}
-			// 	return frequentCustomers;
-			// }
-			// If no frequent customers, show first 5 from the list
-			return allCustomers.value.slice(0, 10);
+			return customerSearchStore.filteredCustomers.slice(0, 10);
 		}
 		return [];
 	}
 
-	// Instant in-memory filter
-	return allCustomers.value
-		.filter((cust) => {
-			const name = (cust.customer_name || "").toLowerCase();
-			const mobile = (cust.mobile_no || "").toLowerCase();
-			const id = (cust.name || "").toLowerCase();
-
-			return (
-				name.includes(searchValue) ||
-				mobile.includes(searchValue) ||
-				id.includes(searchValue)
-			);
-		})
-		.slice(0, 20);
+	return customerSearchStore.searchResults.slice(0, 20);
 });
 
 /**
@@ -2217,7 +2200,13 @@ const displayDiscountAmount = computed(() => {
  * @param {Event} event - Input event from search field
  */
 function handleSearchInput(event) {
-	customerSearch.value = event.target.value;
+	const value = event.target.value;
+	customerSearch.value = value;
+	if (value.trim().length >= 2) {
+		customerSearchStore.searchCustomers(value, props.posProfile);
+	} else {
+		customerSearchStore.clearSearch();
+	}
 }
 
 // Track if customer history has been loaded this session
@@ -2288,6 +2277,7 @@ function handleKeydown(event) {
 		}
 	} else if (event.key === "Escape") {
 		customerSearch.value = "";
+		customerSearchStore.clearSearch();
 		changingCustomer.value = false;
 	}
 }
@@ -2299,10 +2289,11 @@ function handleKeydown(event) {
  * @param {Object} cust - Customer object to select
  */
 function selectCustomer(cust) {
-	// Track selection for frequent customers feature
-	customerSearchStore.trackCustomerSelection(cust.name);
+	// Track selection and keep customer in bounded recent/offline cache
+	customerSearchStore.trackCustomerSelection(cust);
 	emit("select-customer", cust);
 	customerSearch.value = "";
+	customerSearchStore.clearSearch();
 	selectedIndex.value = -1;
 	customerSearchFocused.value = false;
 	previousCustomer.value = null;
@@ -2339,6 +2330,7 @@ function createNewCustomer() {
 	const searchValue = customerSearch.value;
 	// Close dropdown immediately
 	customerSearch.value = "";
+	customerSearchStore.clearSearch();
 	customerSearchFocused.value = false;
 	// Emit event to open customer creation dialog
 	emit("create-customer", searchValue);
@@ -2869,6 +2861,7 @@ function handleOutsideClick(event) {
 		!customerSearchContainer.value.contains(target)
 	) {
 		customerSearch.value = "";
+		customerSearchStore.clearSearch();
 		changingCustomer.value = false;
 
 		// Restore previous customer if set and no customer selected
