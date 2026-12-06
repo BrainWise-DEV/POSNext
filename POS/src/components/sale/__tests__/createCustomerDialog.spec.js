@@ -287,8 +287,12 @@ describe("CreateCustomerDialog edit mode", () => {
 		});
 		await flushPromises();
 
-		const onSuccess = resourceFor("pos_next.api.customers.get_customer_details").opts
-			.onSuccess;
+		const detailsRes = resourceFor("pos_next.api.customers.get_customer_details");
+		expect(detailsRes.opts.makeParams()).toEqual({
+			customer: "CUST-2026-68541",
+			pos_profile: "POS-A",
+		});
+		const onSuccess = detailsRes.opts.onSuccess;
 		await onSuccess({
 			name: "CUST-2026-68541",
 			customer_name: "Mona Said",

@@ -1,159 +1,90 @@
+import { useRealtimeCustomers } from "@/composables/useRealtimeCustomers";
 import { call } from "@/utils/apiWrapper";
+import { logger } from "@/utils/logger";
 import { isOffline } from "@/utils/offline";
 import { offlineWorker } from "@/utils/offline/workerClient";
-import { logger } from "@/utils/logger";
-import { useRealtimeCustomers } from "@/composables/useRealtimeCustomers";
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 
 const log = logger.create("CustomerSearch");
 
+export const DEFAULT_SEARCH_LIMIT = 20;
+export const MAX_OFFLINE_CACHE_SIZE = 50;
+export const SEARCH_DEBOUNCE_MS = 250;
+
+function unwrapCustomers(response) {
+	const list = response?.message ?? response;
+	return Array.isArray(list) ? list : [];
+}
+
 export const useCustomerSearchStore = defineStore("customerSearch", () => {
 	// State
-	const allCustomers = ref([]);
+	const activePosProfile = ref(null);
+	const allCustomers = ref([]); // Bounded initial/recent cache (max MAX_OFFLINE_CACHE_SIZE)
+	const searchResults = ref([]); // Results for the active search term
 	const searchTerm = ref("");
 	const loading = ref(false);
+	const searching = ref(false);
+	const hasSearched = ref(false);
 	const selectedIndex = ref(-1);
 	const recentSearches = ref([]);
 	const frequentCustomers = ref([]);
 
-	// Performance optimization: Pre-computed search indices
-	const searchIndex = ref(new Map());
-	const resultCache = ref(new Map());
+	// Internal request/debounce coordination
+	let debounceTimer = null;
+	let activeRequestId = 0;
+	let initializedProfile = null;
 
-	// Sync state
-	const CUSTOMERS_SYNC_KEY = "pos_customers_last_sync";
-	let serverDataFresh = false;
-
-	// Ultra-fast search helper - optimized for speed
-	function quickMatch(search, customer) {
-		const term = search.toLowerCase();
-
-		// Get or create cached lowercase strings for this customer
-		let cached = searchIndex.value.get(customer.name);
-		if (!cached) {
-			cached = {
-				name: (customer.customer_name || "").toLowerCase(),
-				mobile: (customer.mobile_no || "").toLowerCase(),
-				email: (customer.email_id || "").toLowerCase(),
-				id: (customer.name || "").toLowerCase(),
-				// Pre-compute word starts for super fast word matching
-				nameWords: (customer.customer_name || "").toLowerCase().split(" "),
-			};
-			searchIndex.value.set(customer.name, cached);
+	function clearDebounce() {
+		if (debounceTimer) {
+			clearTimeout(debounceTimer);
+			debounceTimer = null;
 		}
-
-		// Lightning-fast checks in priority order
-		// Name checks (most important)
-		if (cached.name === term) return 300; // Exact name match
-		if (cached.name.startsWith(term)) return 270; // Name starts with
-
-		// Check each word start
-		for (const word of cached.nameWords) {
-			if (word.startsWith(term)) return 240; // Word in name starts with
-		}
-
-		if (cached.name.includes(term)) return 180; // Name contains
-
-		// Phone checks (very important for POS)
-		if (cached.mobile === term) return 250;
-		if (cached.mobile.startsWith(term)) return 225;
-		if (cached.mobile.includes(term)) return 150;
-
-		// Email checks
-		if (cached.email.startsWith(term)) return 200;
-		if (cached.email.includes(term)) return 120;
-
-		// ID checks
-		if (cached.id.startsWith(term)) return 135;
-		if (cached.id.includes(term)) return 90;
-
-		return 0; // No match
 	}
 
-	// Getters - ULTRA OPTIMIZED for zero delay
+	function mergeBoundedCustomers(incoming, existing = allCustomers.value) {
+		const merged = [];
+		const seen = new Set();
+
+		for (const cust of incoming || []) {
+			if (!cust?.name || cust.disabled || seen.has(cust.name)) continue;
+			seen.add(cust.name);
+			merged.push(cust);
+			if (merged.length >= MAX_OFFLINE_CACHE_SIZE) return merged;
+		}
+
+		for (const cust of existing || []) {
+			if (!cust?.name || cust.disabled || seen.has(cust.name)) continue;
+			seen.add(cust.name);
+			merged.push(cust);
+			if (merged.length >= MAX_OFFLINE_CACHE_SIZE) return merged;
+		}
+
+		return merged;
+	}
+
+	// Getters
 	const filteredCustomers = computed(() => {
 		const term = searchTerm.value.trim();
 
-		// Show recent/frequent customers when no search term (CACHED)
+		// When search is empty, return bounded recent/frequent/default suggestions
 		if (!term) {
-			const cacheKey = "empty";
-			let cached = resultCache.value.get(cacheKey);
+			const recentSet = new Set(recentSearches.value);
+			const frequentSet = new Set(frequentCustomers.value);
+			const recent = [];
+			const frequent = [];
+			const other = [];
 
-			if (!cached) {
-				// Build index maps once for O(1) lookup
-				const recentSet = new Set(recentSearches.value);
-				const frequentSet = new Set(frequentCustomers.value);
-
-				// Separate into buckets
-				const recent = [];
-				const frequent = [];
-				const other = [];
-
-				for (const c of allCustomers.value) {
-					if (recentSet.has(c.name)) recent.push(c);
-					else if (frequentSet.has(c.name)) frequent.push(c);
-					else other.push(c);
-				}
-
-				cached = [...recent, ...frequent, ...other].slice(0, 50);
-				resultCache.value.set(cacheKey, cached);
+			for (const c of allCustomers.value) {
+				if (recentSet.has(c.name)) recent.push(c);
+				else if (frequentSet.has(c.name)) frequent.push(c);
+				else other.push(c);
 			}
 
-			return cached;
+			return [...recent, ...frequent, ...other].slice(0, DEFAULT_SEARCH_LIMIT);
 		}
 
-		// Check result cache first
-		const cacheKey = term.toLowerCase();
-		const cachedResult = resultCache.value.get(cacheKey);
-		if (cachedResult) {
-			return cachedResult;
-		}
-
-		// Ultra-fast search with early exit
-		const results = [];
-		const maxResults = 50;
-		let scanned = 0;
-
-		// First pass: Get exact and high-scoring matches ONLY
-		for (const cust of allCustomers.value) {
-			scanned++;
-			const score = quickMatch(term, cust);
-
-			if (score >= 240) {
-				// High priority matches
-				results.push({ customer: cust, score });
-				if (results.length >= maxResults) break; // Exit immediately when we have enough
-			}
-		}
-
-		// Second pass: Fill remaining slots with lower scores if needed
-		if (results.length < maxResults && scanned < allCustomers.value.length) {
-			for (let i = scanned; i < allCustomers.value.length; i++) {
-				const cust = allCustomers.value[i];
-				const score = quickMatch(term, cust);
-
-				if (score > 0 && score < 240) {
-					results.push({ customer: cust, score });
-					if (results.length >= maxResults) break;
-				}
-			}
-		}
-
-		// Sort ONLY what we found (much faster than sorting everything)
-		results.sort((a, b) => b.score - a.score);
-		const final = results.map((r) => r.customer);
-
-		// Cache this result for instant retrieval
-		resultCache.value.set(cacheKey, final);
-
-		// Limit cache size to prevent memory bloat
-		if (resultCache.value.size > 100) {
-			const firstKey = resultCache.value.keys().next().value;
-			resultCache.value.delete(firstKey);
-		}
-
-		return final;
+		return searchResults.value;
 	});
 
 	// Recommendations based on search patterns
@@ -163,7 +94,6 @@ export const useCustomerSearchStore = defineStore("customerSearch", () => {
 
 		const recs = [];
 
-		// Check if it looks like a phone number
 		if (/^\d+$/.test(term)) {
 			recs.push({
 				type: "phone",
@@ -172,7 +102,6 @@ export const useCustomerSearchStore = defineStore("customerSearch", () => {
 			});
 		}
 
-		// Check if it looks like an email
 		if (term.includes("@")) {
 			recs.push({
 				type: "email",
@@ -181,9 +110,10 @@ export const useCustomerSearchStore = defineStore("customerSearch", () => {
 			});
 		}
 
-		// Suggest creating new customer if no exact matches
-		const exactMatch = allCustomers.value.some((c) => c.customer_name?.toLowerCase() === term);
-		if (!exactMatch && filteredCustomers.value.length < 5) {
+		const exactMatch = filteredCustomers.value.some(
+			(c) => c.customer_name?.toLowerCase() === term
+		);
+		if (hasSearched.value && !searching.value && !exactMatch && filteredCustomers.value.length < 5) {
 			recs.push({
 				type: "create",
 				text: __("Create new customer: {0}", [term]),
@@ -194,116 +124,181 @@ export const useCustomerSearchStore = defineStore("customerSearch", () => {
 		return recs;
 	});
 
-	// Actions
+	async function executeSearch(trimmedTerm, posProfile, limit = DEFAULT_SEARCH_LIMIT) {
+		const requestId = ++activeRequestId;
+		const profile = posProfile || activePosProfile.value;
+		const safeLimit = Math.min(Math.max(Number(limit) || DEFAULT_SEARCH_LIMIT, 1), MAX_OFFLINE_CACHE_SIZE);
+
+		if (!profile) {
+			searchResults.value = [];
+			loading.value = false;
+			searching.value = false;
+			hasSearched.value = true;
+			return [];
+		}
+
+		loading.value = true;
+		searching.value = true;
+
+		try {
+			if (!isOffline()) {
+				const response = await call("pos_next.api.customers.get_customers", {
+					pos_profile: profile,
+					search_term: trimmedTerm,
+					limit: safeLimit,
+				});
+				if (requestId !== activeRequestId) return [];
+				const active = unwrapCustomers(response).filter((c) => !c.disabled);
+				searchResults.value = active;
+				return active;
+			}
+
+			const cached = await offlineWorker.searchCachedCustomers(trimmedTerm, safeLimit);
+			if (requestId !== activeRequestId) return [];
+			const active = (Array.isArray(cached) ? cached : []).filter((c) => !c.disabled);
+			searchResults.value = active;
+			return active;
+		} catch (error) {
+			if (requestId !== activeRequestId) return [];
+			log.error("Error searching customers:", error);
+			// Graceful fallback to bounded offline cache on transient network errors
+			try {
+				const cached = await offlineWorker.searchCachedCustomers(trimmedTerm, safeLimit);
+				if (requestId !== activeRequestId) return [];
+				const active = (Array.isArray(cached) ? cached : []).filter((c) => !c.disabled);
+				searchResults.value = active;
+				return active;
+			} catch {
+				searchResults.value = [];
+				return [];
+			}
+		} finally {
+			if (requestId === activeRequestId) {
+				loading.value = false;
+				searching.value = false;
+				hasSearched.value = true;
+			}
+		}
+	}
+
+	/**
+	 * Search customers on the server (with debounce) or in the bounded offline cache when offline.
+	 */
+	function searchCustomers(
+		term,
+		posProfile = null,
+		{ immediate = false, limit = DEFAULT_SEARCH_LIMIT, debounceMs = SEARCH_DEBOUNCE_MS } = {}
+	) {
+		if (posProfile) {
+			activePosProfile.value = posProfile;
+		}
+		const raw = term ?? "";
+		searchTerm.value = raw;
+		selectedIndex.value = -1;
+		clearDebounce();
+
+		const trimmed = raw.trim();
+		if (!trimmed) {
+			activeRequestId++;
+			searchResults.value = [];
+			loading.value = false;
+			searching.value = false;
+			hasSearched.value = false;
+			return Promise.resolve(filteredCustomers.value);
+		}
+
+		searching.value = true;
+		hasSearched.value = false;
+
+		if (immediate) {
+			return executeSearch(trimmed, posProfile || activePosProfile.value, limit);
+		}
+
+		return new Promise((resolve) => {
+			debounceTimer = setTimeout(async () => {
+				debounceTimer = null;
+				const results = await executeSearch(trimmed, posProfile || activePosProfile.value, limit);
+				resolve(results);
+			}, debounceMs);
+		});
+	}
+
+	/**
+	 * Load a small, bounded initial page of customers for default suggestions and offline fallback.
+	 * Never dumps the full ERPNext Customer table into IndexedDB.
+	 */
 	async function loadAllCustomers(posProfile, forceReload = false) {
 		if (!posProfile) {
 			return;
 		}
 
-		// Skip if we already have fresh server data this session
-		if (!forceReload && serverDataFresh && allCustomers.value.length > 0) {
+		activePosProfile.value = posProfile;
+
+		if (!forceReload && initializedProfile === posProfile && allCustomers.value.length > 0) {
 			return;
 		}
 
 		loading.value = true;
 		try {
-			// Step 1: Load from IndexedDB cache (instant display)
-			const cachedCustomers = await offlineWorker.searchCachedCustomers("", 0);
-
-			if (cachedCustomers && cachedCustomers.length > 0) {
-				allCustomers.value = cachedCustomers;
-				log.debug(`Loaded ${cachedCustomers.length} customers from cache`);
+			// Step 1: Hydrate bounded offline cache for instant suggestions / offline fallback
+			const cachedCustomers = await offlineWorker.searchCachedCustomers("", MAX_OFFLINE_CACHE_SIZE);
+			if (Array.isArray(cachedCustomers) && cachedCustomers.length > 0) {
+				allCustomers.value = mergeBoundedCustomers(cachedCustomers, []);
 			}
 
-			// Step 2: If online, fetch delta from server
+			// Step 2: If online, fetch only a bounded initial page (never limit=0)
 			if (!isOffline()) {
-				// Empty cache: a delta since the last sync would return nothing, so fetch everything
-				const lastSync =
-					forceReload || !cachedCustomers?.length
-						? null
-						: localStorage.getItem(CUSTOMERS_SYNC_KEY);
-
 				const response = await call("pos_next.api.customers.get_customers", {
 					pos_profile: posProfile,
 					search_term: "",
-					start: 0,
-					limit: 0,
-					modified_since: lastSync,
+					limit: DEFAULT_SEARCH_LIMIT,
 				});
-				const delta = response?.message || response || [];
+				const fetched = unwrapCustomers(response).filter((c) => !c.disabled);
+				const merged = mergeBoundedCustomers(fetched, allCustomers.value);
+				allCustomers.value = merged;
 
-				if (delta.length > 0) {
-					const active = delta.filter((c) => !c.disabled);
-					const disabled = delta.filter((c) => c.disabled);
-
-					// Merge active customers into memory
-					const existingMap = new Map(allCustomers.value.map((c) => [c.name, c]));
-					for (const c of active) {
-						existingMap.set(c.name, c);
-					}
-					// Remove disabled customers from memory
-					for (const c of disabled) {
-						existingMap.delete(c.name);
-					}
-					allCustomers.value = Array.from(existingMap.values());
-
-					// Persist active to IndexedDB
-					if (active.length) {
-						await offlineWorker.cacheCustomers(active);
-					}
-					// Remove disabled from IndexedDB
-					if (disabled.length) {
-						await offlineWorker.deleteCustomers(disabled.map((c) => c.name));
-					}
-
-					log.debug(
-						`Synced ${active.length} active, removed ${disabled.length} disabled customers`
-					);
+				if (merged.length > 0) {
+					await offlineWorker.cacheCustomers(merged);
 				}
 
-				serverDataFresh = true;
-				localStorage.setItem(CUSTOMERS_SYNC_KEY, new Date().toISOString());
+				initializedProfile = posProfile;
+				log.debug(`Loaded ${fetched.length} initial customers (bounded cache: ${merged.length})`);
 			} else if (allCustomers.value.length === 0) {
-				// Offline and cache is empty
 				log.warn("Offline mode: No cached customers available");
-				allCustomers.value = [];
 			}
 
-			// Clear caches when new data is loaded
-			searchIndex.value.clear();
-			resultCache.value.clear();
-		} catch (error) {
-			log.error("Error loading customers:", error);
-			if (allCustomers.value.length === 0) {
-				allCustomers.value = [];
+			// On explicit refresh, also re-run any active search term against the server
+			if (forceReload && searchTerm.value.trim()) {
+				await executeSearch(searchTerm.value.trim(), posProfile, DEFAULT_SEARCH_LIMIT);
 			}
+		} catch (error) {
+			log.error("Error loading initial customers:", error);
 		} finally {
 			loading.value = false;
 		}
 	}
 
 	async function addCustomerToCache(customer) {
+		if (!customer?.name) return;
 		try {
-			// Add to local array (at the beginning for visibility)
-			const existingWithoutNew = allCustomers.value.filter(
-				(cust) => cust.name !== customer.name
-			);
-			allCustomers.value = [customer, ...existingWithoutNew];
+			allCustomers.value = mergeBoundedCustomers([customer], allCustomers.value);
 
-			// Cache in worker (IndexedDB)
+			// Keep active search results in sync if this customer is already shown
+			const idx = searchResults.value.findIndex((c) => c.name === customer.name);
+			if (idx >= 0) {
+				const next = [...searchResults.value];
+				next[idx] = { ...next[idx], ...customer };
+				searchResults.value = next;
+			}
+
 			await offlineWorker.cacheCustomers([customer]);
-
-			// Clear BOTH caches to ensure new customer appears in search
-			searchIndex.value.clear();
-			resultCache.value.clear();
-
-			log.success(`New customer cached: ${customer.customer_name}`);
+			log.success(`Customer cached locally: ${customer.customer_name || customer.name}`);
 		} catch (error) {
-			log.error("Error caching newly created customer:", error);
+			log.error("Error caching customer:", error);
 		}
 	}
 
-	// Real-time Push Integration
+	// Real-time Push Integration: only update/purge entries already present in local view/cache
 	const { onCustomerUpdate } = useRealtimeCustomers();
 	onCustomerUpdate(async (data) => {
 		const {
@@ -317,44 +312,49 @@ export const useCustomerSearchStore = defineStore("customerSearch", () => {
 			custom_verified_email,
 			custom_email_verified_on,
 		} = data;
-		console.log("Customer update via real-time:", data);
+
 		if (action === "delete" || disabled) {
-			// Remove from memory
 			allCustomers.value = allCustomers.value.filter((c) => c.name !== name);
-
-			// Remove from IndexedDB
-			await offlineWorker.deleteCustomers([name]);
-
-			// Clear search caches
-			searchIndex.value.clear();
-			resultCache.value.clear();
-
+			searchResults.value = searchResults.value.filter((c) => c.name !== name);
+			await offlineWorker.deleteCustomers?.([name]);
 			log.info(`Customer removed/disabled via real-time: ${name}`);
-		} else {
-			// Upsert (Create or Update)
-			const customer = {
-				name,
-				customer_name,
-				mobile_no,
-				email_id,
-				custom_email_verified,
-				custom_verified_email,
-				custom_email_verified_on,
-				disabled: !!disabled,
-			};
-			await addCustomerToCache(customer);
+			return;
 		}
+
+		const inLocal = allCustomers.value.some((c) => c.name === name);
+		const inResults = searchResults.value.some((c) => c.name === name);
+		if (!inLocal && !inResults) {
+			// Do not grow the local cache unboundedly for customers from other branches/sessions;
+			// server-side search will return them immediately when queried.
+			return;
+		}
+
+		const customer = {
+			name,
+			customer_name,
+			mobile_no,
+			email_id,
+			custom_email_verified,
+			custom_verified_email,
+			custom_email_verified_on,
+			disabled: !!disabled,
+		};
+		await addCustomerToCache(customer);
 	});
 
-	function setSearchTerm(term) {
-		searchTerm.value = term;
-		selectedIndex.value = -1;
+	function setSearchTerm(term, posProfile = null) {
+		return searchCustomers(term, posProfile);
 	}
 
 	function clearSearch() {
+		clearDebounce();
+		activeRequestId++;
 		searchTerm.value = "";
+		searchResults.value = [];
 		selectedIndex.value = -1;
-		// Don't clear resultCache on empty search - it's beneficial
+		loading.value = false;
+		searching.value = false;
+		hasSearched.value = false;
 	}
 
 	function setSelectedIndex(index) {
@@ -365,22 +365,31 @@ export const useCustomerSearchStore = defineStore("customerSearch", () => {
 		selectedIndex.value = -1;
 	}
 
-	function trackCustomerSelection(customerId) {
-		// Add to recent searches (max 10)
+	function trackCustomerSelection(customerOrId) {
+		const customerId = typeof customerOrId === "object" ? customerOrId?.name : customerOrId;
+		if (!customerId) return;
+
 		recentSearches.value = [
 			customerId,
 			...recentSearches.value.filter((id) => id !== customerId),
 		].slice(0, 10);
 
-		// Track frequency
 		const index = frequentCustomers.value.indexOf(customerId);
 		if (index > -1) {
-			// Move to front if already exists
 			frequentCustomers.value.splice(index, 1);
 		}
 		frequentCustomers.value = [customerId, ...frequentCustomers.value].slice(0, 20);
 
-		// Persist to localStorage
+		// Keep recently selected customers in the bounded offline cache
+		const customerObj =
+			typeof customerOrId === "object" && customerOrId?.name
+				? customerOrId
+				: searchResults.value.find((c) => c.name === customerId) ||
+					allCustomers.value.find((c) => c.name === customerId);
+		if (customerObj) {
+			addCustomerToCache(customerObj);
+		}
+
 		try {
 			localStorage.setItem("pos_recent_customers", JSON.stringify(recentSearches.value));
 			localStorage.setItem(
@@ -404,11 +413,31 @@ export const useCustomerSearchStore = defineStore("customerSearch", () => {
 		}
 	}
 
+	function reset() {
+		clearDebounce();
+		activeRequestId++;
+		activePosProfile.value = null;
+		initializedProfile = null;
+		allCustomers.value = [];
+		searchResults.value = [];
+		searchTerm.value = "";
+		loading.value = false;
+		searching.value = false;
+		hasSearched.value = false;
+		selectedIndex.value = -1;
+		recentSearches.value = [];
+		frequentCustomers.value = [];
+	}
+
 	return {
 		// State
+		activePosProfile,
 		allCustomers,
+		searchResults,
 		searchTerm,
 		loading,
+		searching,
+		hasSearched,
 		selectedIndex,
 		recentSearches,
 		frequentCustomers,
@@ -419,6 +448,7 @@ export const useCustomerSearchStore = defineStore("customerSearch", () => {
 
 		// Actions
 		loadAllCustomers,
+		searchCustomers,
 		addCustomerToCache,
 		setSearchTerm,
 		clearSearch,
@@ -426,5 +456,6 @@ export const useCustomerSearchStore = defineStore("customerSearch", () => {
 		resetSelectedIndex,
 		trackCustomerSelection,
 		loadCustomerHistory,
+		reset,
 	};
 });
