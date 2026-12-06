@@ -10,6 +10,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt
 
+from pos_next.db_errors import reraise_if_lock_error
 from pos_next.integrations.registry import (
 	get_external_loyalty_balance,
 	is_external_loyalty_mode,
@@ -142,6 +143,7 @@ def process_loyalty_to_wallet(doc, method=None):
 		)
 
 	except Exception as e:
+		reraise_if_lock_error(e)
 		frappe.log_error(
 			title="Loyalty to Wallet Conversion Error",
 			message=f"Invoice: {doc.name}, Error: {e!s}\n{frappe.get_traceback()}",
@@ -158,7 +160,9 @@ def get_wallet_amount_from_payments(payments):
 
 	wallet_modes = _get_wallet_payment_modes()
 	for payment in payments:
-		mode_of_payment = payment.get("mode_of_payment") if isinstance(payment, dict) else payment.mode_of_payment
+		mode_of_payment = (
+			payment.get("mode_of_payment") if isinstance(payment, dict) else payment.mode_of_payment
+		)
 		if not mode_of_payment:
 			continue
 
@@ -233,7 +237,8 @@ def get_customer_wallet_balance(customer, company=None, exclude_invoice=None, po
 		try:
 			balance = get_external_loyalty_balance(customer)
 			return flt(balance.get("balance_iqd")) if balance else 0.0
-		except Exception:
+		except Exception as exc:
+			reraise_if_lock_error(exc)
 			frappe.log_error(frappe.get_traceback(), "Magento LP Balance Error")
 			return 0.0
 
@@ -262,7 +267,8 @@ def get_customer_wallet_balance(customer, company=None, exclude_invoice=None, po
 
 		return available_balance if available_balance > 0 else 0.0
 
-	except Exception:
+	except Exception as exc:
+		reraise_if_lock_error(exc)
 		frappe.log_error(frappe.get_traceback(), "Wallet Balance Error")
 		return 0.0
 
@@ -344,8 +350,10 @@ def create_wallet_on_customer_insert(doc, method=None):
 		return
 
 	try:
-		_get_or_create_wallet(doc.name, company, pos_settings=pos_settings)
-	except Exception:
+
+		get_or_create_wallet(doc.name, company, pos_settings=pos_settings)
+	except Exception as exc:
+		reraise_if_lock_error(exc)
 		frappe.log_error(frappe.get_traceback(), f"Wallet auto-create failed for {doc.name}")
 
 
@@ -546,9 +554,7 @@ def get_wallet_info(customer, company, pos_profile=None):
 	if wallet:
 		result["wallet_exists"] = True
 		result["wallet_name"] = wallet.name
-		result["wallet_balance"] = get_customer_wallet_balance(
-			customer, company, pos_profile=pos_profile
-		)
+		result["wallet_balance"] = get_customer_wallet_balance(customer, company, pos_profile=pos_profile)
 	elif result["auto_create"]:
 		# Auto-create wallet for customer if enabled
 		try:

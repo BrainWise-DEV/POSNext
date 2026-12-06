@@ -259,6 +259,13 @@
 				</template>
 			</POSHeader>
 
+			<UnsettledCheckoutBanner
+				v-if="shiftStore.hasOpenShift"
+				:pos-profile="shiftStore.profileName"
+				:is-offline="offlineStore.isOffline"
+				:currency="shiftStore.profileCurrency"
+			/>
+
 			<!-- Main Content: Responsive Layout -->
 			<div
 				v-if="shiftStore.hasOpenShift"
@@ -492,10 +499,7 @@
 			</div>
 
 			<!-- No Shift Placeholder -->
-			<div
-				v-else
-				class="flex-1 min-h-0 flex items-center justify-center bg-gray-50"
-			>
+			<div v-else class="flex-1 min-h-0 flex items-center justify-center bg-gray-50">
 				<div class="text-center">
 					<div
 						class="mx-auto flex items-center justify-center h-24 w-24 rounded-full bg-blue-100"
@@ -1109,6 +1113,8 @@ import ItemSelectionDialog from "@/components/sale/ItemSelectionDialog.vue";
 import ItemsSelector from "@/components/sale/ItemsSelector.vue";
 import OffersDialog from "@/components/sale/OffersDialog.vue";
 import OfflineInvoicesDialog from "@/components/sale/OfflineInvoicesDialog.vue";
+import UnsettledCheckoutBanner from "@/components/sale/UnsettledCheckoutBanner.vue";
+import { checkoutGuardName, checkoutTabGuard, currentUserId } from "@/utils/checkoutTabGuard";
 import PaymentDialog from "@/components/sale/PaymentDialog.vue";
 import ProductManagement from "@/components/sale/ProductManagement.vue";
 import PromotionManagement from "@/components/sale/PromotionManagement.vue";
@@ -1350,7 +1356,7 @@ const profileWarehouses = computed(() => {
 
 const canAccessShiftActions = computed(() => shiftStore.hasOpenShift);
 const canRecordPosExpense = computed(
-	() => canAccessShiftActions.value && shiftStore.allowPosExpense,
+	() => canAccessShiftActions.value && shiftStore.allowPosExpense
 );
 
 /** Desk link only for users with the Nexus POS Manager role (from bootstrap API). */
@@ -1608,8 +1614,8 @@ onMounted(async () => {
 				? offlineStore.checkOfflineCacheAvailability()
 				: offlineStore.preloadDataForOffline(
 						shiftStore.currentProfile,
-						shiftStore.currentShift?.name,
-					),
+						shiftStore.currentShift?.name
+				  ),
 			draftsStore.updateDraftsCount(),
 			// Invoices queued in an earlier offline session: sync now, not on the next reconnect
 			offlineStore.isOffline ? null : offlineStore.syncAllPending(),
@@ -1911,8 +1917,8 @@ async function handleShiftOpened() {
 			? offlineStore.checkOfflineCacheAvailability()
 			: offlineStore.preloadDataForOffline(
 					shiftStore.currentProfile,
-					shiftStore.currentShift?.name,
-				),
+					shiftStore.currentShift?.name
+			  ),
 		draftsStore.updateDraftsCount(),
 		// Invoices queued in an earlier offline session: sync now, not on the next reconnect
 		offlineStore.isOffline ? null : offlineStore.syncAllPending(),
@@ -2144,7 +2150,37 @@ async function handleErrorRetry() {
 	}
 }
 
+/**
+ * One checkout at a time per cashier, shift and profile across browser tabs (see
+ * checkoutTabGuard.js). A second tab is told to wait; a double press in this tab is ignored,
+ * as the submit gate always did.
+ */
 async function handlePaymentCompleted(paymentData) {
+	const slot = await checkoutTabGuard.acquire(
+		checkoutGuardName({
+			posProfile: cartStore.posProfile,
+			user: currentUserId(),
+			shift: cartStore.posOpeningShift,
+		})
+	);
+	if (!slot.ok) {
+		if (slot.reason === "other_tab") {
+			showWarning(
+				__(
+					"Another POS tab is completing a sale. Wait for it to finish, or close it, then press pay again."
+				)
+			);
+		}
+		return;
+	}
+	try {
+		await processPayment(paymentData);
+	} finally {
+		slot.release();
+	}
+}
+
+async function processPayment(paymentData) {
 	try {
 		const customerValue = cartStore.customer?.name || cartStore.customer;
 		if (!customerValue && !shiftStore.profileCustomer) {
@@ -2364,10 +2400,7 @@ async function handlePaymentCompleted(paymentData) {
 					draftsStore.deleteDraft(draftIdToDelete);
 				}
 
-				// Refresh stock - Direct API (50-200ms), no Socket.IO lag!
-				await stockStore.refresh(soldItemCodes, shiftStore.profileWarehouse);
-
-				// Keep the offline batch cache in step; the refresh above covers stock only
+				// Keep the offline batch cache in step; the stock refresh covers stock only
 				for (const item of soldBatches) {
 					const qty = (item.quantity || item.qty || 0) * (item.conversion_factor || 1);
 					deductCachedBatchQty(item.item_code, item.batch_no, qty).catch(() => {});
@@ -2378,9 +2411,19 @@ async function handlePaymentCompleted(paymentData) {
 					log.debug("Background invoice cache refresh failed:", err)
 				);
 
+				// Stock refresh is not needed to show the receipt: start it now, never wait for it
+				// (it has its own 10 s limit and handles its own errors).
+				stockStore.refresh(soldItemCodes, shiftStore.profileWarehouse);
+
 				if (shiftStore.autoPrintEnabled || posSettingsStore.silentPrint) {
 					try {
-						await handlePrintInvoice({ name: invoiceName });
+						await handlePrintInvoice(
+							{ name: invoiceName },
+							{
+								printFormat: shiftStore.currentProfile?.print_format || null,
+								letterhead: shiftStore.currentProfile?.letter_head || null,
+							}
+						);
 						showSuccess(__("Invoice {0} created and sent to printer", [invoiceName]));
 					} catch (error) {
 						log.error("Auto-print error:", error);
@@ -2524,8 +2567,8 @@ function handleCloseShift() {
 	if (!canCloseShiftWithPendingExpenses(offlineStore.pendingExpensesCount)) {
 		showError(
 			__(
-				"Sync or delete pending offline expenses before closing this shift. Unsynced cash expenses cannot be booked after the shift is closed.",
-			),
+				"Sync or delete pending offline expenses before closing this shift. Unsynced cash expenses cannot be booked after the shift is closed."
+			)
 		);
 		return;
 	}
@@ -2593,8 +2636,8 @@ function logoutWithCloseShift() {
 		uiStore.showLogoutDialog = false;
 		showError(
 			__(
-				"Sync or delete pending offline expenses before closing this shift. Unsynced cash expenses cannot be booked after the shift is closed.",
-			),
+				"Sync or delete pending offline expenses before closing this shift. Unsynced cash expenses cannot be booked after the shift is closed."
+			)
 		);
 		return;
 	}
@@ -3170,7 +3213,13 @@ function handleViewInvoice(invoice) {
 }
 
 // Centralized print handler - uses printInvoice.js utilities
-async function handlePrintInvoice(invoiceData) {
+/**
+ * @param {object} invoiceData
+ * @param {{printFormat?: string|null, letterhead?: string|null}|null} [profilePrint]
+ *   The print settings of the POS Profile that made this sale, when known: the receipt then opens
+ *   without loading the invoice or the profile first.
+ */
+async function handlePrintInvoice(invoiceData, profilePrint = null) {
 	try {
 		invoiceData = await hydrateLocalOnlyInvoice(invoiceData || {});
 		const offlineSnapshot = uiStore.lastOfflinePrintDoc;
@@ -3197,7 +3246,11 @@ async function handlePrintInvoice(invoiceData) {
 		} else {
 			// If it's just an invoice object with name, fetch and print
 			// printInvoiceByName will automatically fetch the print format from the invoice's POS Profile
-			await printInvoiceByName(invoiceData.name);
+			await printInvoiceByName(
+				invoiceData.name,
+				profilePrint?.printFormat || null,
+				profilePrint?.letterhead || null
+			);
 		}
 	} catch (error) {
 		log.error("Error printing invoice:", error);

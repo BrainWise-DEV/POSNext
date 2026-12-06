@@ -3,14 +3,13 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - frappe may not be installed during setup
 	frappe = None
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"
 
 
 def console(*data):
 	"""Publish data to browser console for debugging"""
 	if frappe:
 		frappe.publish_realtime("toconsole", data, user=frappe.session.user)
-
 
 
 # Frappe/ERPNext compatibility shim:

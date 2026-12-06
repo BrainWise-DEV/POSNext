@@ -95,7 +95,11 @@ jinja = {
 # --------
 fixtures = [
 	{"dt": "Role", "filters": [["role_name", "in", ["POSNext Cashier", "Nexus POS Manager"]]]},
-	{"dt": "Custom DocPerm", "filters": [["role", "in", ["POSNext Cashier", "Nexus POS Manager"]]]},
+	{
+		"dt": "Custom DocPerm",
+		"filters": [["role", "in", ["POSNext Cashier", "Nexus POS Manager", "Customer", "POS User"]]],
+	},
+	{"dt": "Role Profile", "filters": [["role_profile", "in", ["POSNext Cashier"]]]},
 ]
 
 # Installation
@@ -103,6 +107,7 @@ fixtures = [
 
 # before_install = "pos_next.install.before_install"
 after_install = "pos_next.install.after_install"
+before_migrate = "pos_next.install.keep_standard_permissions"
 after_migrate = "pos_next.install.after_migrate"
 
 # Uninstallation
@@ -283,7 +288,6 @@ permission_query_conditions = {
 # default_log_clearing_doctypes = {
 # 	"Logging DocType Name": 30  # days to retain logs
 # }
-
 
 
 # Extension points consumed by POS Next, implemented by optional apps
