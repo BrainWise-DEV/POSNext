@@ -24,8 +24,8 @@ VOLUME METRICS
 
 PAYMENT BREAKDOWN
 -----------------
-- Cash: SUM(amount) where mode_of_payment contains "cash"
-- Non-Cash: SUM(amount) for all other payment methods
+- Cash: SUM(amount) for Cash modes (excluding Cash on Delivery) minus change_amount
+- Non-Cash: SUM(amount) for all other payment methods (Card, Wallet, COD, etc.)
 
 PERFORMANCE METRICS
 -------------------
@@ -730,19 +730,36 @@ def fetch_payment_data_batch(shifts):
 	return result
 
 
+def _is_cash_payment_mode(mode_of_payment, mode_type=None):
+	"""Return True for drawer cash modes, excluding Cash on Delivery (COD).
+
+	Prefers the authoritative ``Mode of Payment.type`` (so localized cash modes
+	also classify as Cash), while explicitly excluding Cash on Delivery even if
+	configured with ``type = "Cash"``.
+	"""
+	mode_lower = (mode_of_payment or "").strip().lower()
+	if "delivery" in mode_lower or "cod" in mode_lower.split():
+		return False
+	if mode_type:
+		return mode_type.strip().lower() == "cash"
+	return "cash" in mode_lower
+
+
 def fetch_payment_data_single(shift):
-	"""Fetch payment data for a single shift via pos_transactions child table"""
+	"""Fetch net payment data for a single shift via pos_transactions child table."""
 	query = """
 		SELECT
-			LOWER(sip.mode_of_payment) AS mode,
+			sip.mode_of_payment AS mode,
+			COALESCE(NULLIF(mop.type, ''), NULLIF(sip.type, '')) AS mode_type,
 			SUM(sip.amount) AS amount
 		FROM `tabSales Invoice Payment` sip
 		INNER JOIN `tabSales Invoice` si ON si.name = sip.parent
 		INNER JOIN `tabSales Invoice Reference` sir ON sir.sales_invoice = si.name
 			AND sir.parent = %(shift)s
 			AND sir.parenttype = 'POS Closing Shift'
+		LEFT JOIN `tabMode of Payment` mop ON mop.name = sip.mode_of_payment
 		WHERE si.docstatus = 1 AND si.is_return = 0
-		GROUP BY LOWER(sip.mode_of_payment)
+		GROUP BY sip.mode_of_payment, COALESCE(NULLIF(mop.type, ''), NULLIF(sip.type, ''))
 	"""
 
 	payments = frappe.db.sql(
@@ -753,13 +770,34 @@ def fetch_payment_data_single(shift):
 		as_dict=True,
 	)
 
-	cash = 0
-	non_cash = 0
+	cash = 0.0
+	non_cash = 0.0
 	for p in payments:
-		if "cash" in (p.mode or ""):
+		if _is_cash_payment_mode(p.mode, p.mode_type):
 			cash += flt(p.amount)
 		else:
 			non_cash += flt(p.amount)
+
+	# Subtract invoice-level change_amount once per invoice (not per payment row)
+	# so over-tendered cash (e.g. 200 bill on a 150 sale -> 50 change) does not
+	# inflate the shift's cash total.
+	change_row = frappe.db.sql(
+		"""
+		SELECT COALESCE(SUM(si.change_amount), 0) AS total_change
+		FROM `tabSales Invoice` si
+		INNER JOIN `tabSales Invoice Reference` sir ON sir.sales_invoice = si.name
+			AND sir.parent = %(shift)s
+			AND sir.parenttype = 'POS Closing Shift'
+		WHERE si.docstatus = 1 AND si.is_return = 0
+		""",
+		{
+			"shift": shift.shift_id,
+		},
+		as_dict=True,
+	)
+	total_change = flt(change_row[0].total_change) if change_row else 0.0
+	if total_change:
+		cash -= total_change
 
 	return {"cash": cash, "non_cash": non_cash}
 
