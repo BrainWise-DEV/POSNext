@@ -20,19 +20,25 @@ class TestCustomersAndWalletSecurity(FrappeTestCase):
 			patch("pos_next.api.customers.ensure_pos_user", return_value="cashier@example.com"),
 			patch("pos_next.api.customers.frappe.has_permission", return_value=True),
 			patch("pos_next.api.customers.frappe.get_cached_doc", return_value=frappe._dict()),
-			patch("pos_next.api.customers.frappe.get_all", return_value=[]) as mock_get_all,
+			patch("pos_next.api.customers.frappe.get_list", return_value=[]) as mock_get_list,
 		):
 			customers.get_customers(pos_profile="Main POS", limit=0)
-			self.assertEqual(mock_get_all.call_args.kwargs["limit"], customers.MAX_CUSTOMERS_LIMIT)
+			self.assertEqual(
+				mock_get_list.call_args.kwargs["limit_page_length"], customers.MAX_CUSTOMERS_LIMIT
+			)
 
 			customers.get_customers(pos_profile="Main POS", limit=-5)
-			self.assertEqual(mock_get_all.call_args.kwargs["limit"], customers.MAX_CUSTOMERS_LIMIT)
+			self.assertEqual(
+				mock_get_list.call_args.kwargs["limit_page_length"], customers.MAX_CUSTOMERS_LIMIT
+			)
 
 			customers.get_customers(pos_profile="Main POS", limit=999999)
-			self.assertEqual(mock_get_all.call_args.kwargs["limit"], customers.MAX_CUSTOMERS_LIMIT)
+			self.assertEqual(
+				mock_get_list.call_args.kwargs["limit_page_length"], customers.MAX_CUSTOMERS_LIMIT
+			)
 
 			customers.get_customers(pos_profile="Main POS", limit=15)
-			self.assertEqual(mock_get_all.call_args.kwargs["limit"], 15)
+			self.assertEqual(mock_get_list.call_args.kwargs["limit_page_length"], 15)
 
 	def test_get_customers_enforces_pos_profile_and_customer_read_permission(self):
 		with (
@@ -51,10 +57,11 @@ class TestCustomersAndWalletSecurity(FrappeTestCase):
 
 		with (
 			patch("pos_next.api.customers.ensure_desk_user", return_value="cashier@example.com"),
+			patch("pos_next.api.customers.ensure_pos_user", return_value="cashier@example.com"),
 			patch("pos_next.api.customers.frappe.has_permission", return_value=False),
 		):
 			with self.assertRaises(frappe.PermissionError):
-				customers.get_customers()
+				customers.get_customers(pos_profile="Main POS")
 
 	def test_get_customer_details_enforces_permission_and_filters_fields(self):
 		full_doc = frappe._dict(
@@ -80,17 +87,20 @@ class TestCustomersAndWalletSecurity(FrappeTestCase):
 
 		with (
 			patch("pos_next.api.customers.ensure_desk_user", return_value="cashier@example.com"),
+			patch("pos_next.api.customers.ensure_pos_user", return_value="cashier@example.com"),
 			patch("pos_next.api.customers.frappe.has_permission", return_value=False),
 		):
 			with self.assertRaises(frappe.PermissionError):
-				customers.get_customer_details("CUST-001")
+				customers.get_customer_details("CUST-001", pos_profile="Main POS")
 
 		with (
 			patch("pos_next.api.customers.ensure_desk_user", return_value="cashier@example.com"),
+			patch("pos_next.api.customers.ensure_pos_user", return_value="cashier@example.com"),
 			patch("pos_next.api.customers.frappe.has_permission", return_value=True),
 			patch("pos_next.api.customers.frappe.get_doc", return_value=full_doc),
+			patch("pos_next.api.customers.frappe.get_cached_doc", return_value=frappe._dict()),
 		):
-			result = customers.get_customer_details("CUST-001")
+			result = customers.get_customer_details("CUST-001", pos_profile="Main POS")
 			self.assertEqual(result["name"], "CUST-001")
 			self.assertEqual(result["customer_name"], "Jane Doe")
 			self.assertNotIn("tax_id", result)
