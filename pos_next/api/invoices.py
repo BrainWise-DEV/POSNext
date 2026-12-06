@@ -10,6 +10,7 @@ from erpnext.stock.doctype.batch.batch import get_batch_no, get_batch_qty
 from frappe import _
 from frappe.utils import cint, cstr, flt, get_datetime, nowdate, nowtime
 
+from pos_next.api.security import ensure_desk_user, ensure_pos_user, is_pos_supervisor
 from pos_next.db_errors import is_lock_error, reraise_if_lock_error
 from pos_next.diagnostics import log_lock_failure
 from pos_next.perf import StepTimer
@@ -30,6 +31,7 @@ FIELD_MAX_DISCOUNT_ALLOWED = "max_discount_allowed"
 DOCTYPE_SALES_INVOICE = "Sales Invoice"
 DOCTYPE_POS_SETTINGS = "POS Settings"
 DOCTYPE_COMMENT = "Comment"
+ALLOWED_RETURN_DOCTYPES = frozenset({"Sales Invoice", "POS Invoice"})
 
 
 from erpnext.accounts.doctype.pricing_rule.pricing_rule import (
@@ -448,6 +450,34 @@ def _auto_set_return_batches(invoice_doc):
 # ==========================================
 
 
+def _ensure_opening_shift_for_invoice(opening_shift_name: str | None, pos_profile: str | None) -> None:
+	"""Ensure an attached POS Opening Shift belongs to the caller (or supervisor) and POS Profile."""
+	if not opening_shift_name:
+		return
+
+	current_user = ensure_desk_user()
+	shift = frappe.db.get_value(
+		"POS Opening Shift",
+		opening_shift_name,
+		["user", "pos_profile", "status", "docstatus"],
+		as_dict=True,
+	)
+	if not shift:
+		return
+
+	if shift.user != current_user and not is_pos_supervisor(current_user):
+		frappe.throw(
+			_("You cannot attach an invoice to another user's shift"),
+			frappe.PermissionError,
+		)
+
+	if pos_profile and shift.pos_profile and shift.pos_profile != pos_profile:
+		frappe.throw(
+			_("POS Opening Shift does not match POS Profile"),
+			frappe.ValidationError,
+		)
+
+
 @frappe.whitelist()
 def validate_return_items(original_invoice_name, return_items, doctype="Sales Invoice"):
 	"""Ensure that return items do not exceed the quantity from the original invoice.
@@ -456,6 +486,10 @@ def validate_return_items(original_invoice_name, return_items, doctype="Sales In
 	A plain read, for the screen to check a return before it is made. The check that guards the
 	return being saved is ``_validate_return_items(..., lock=True)``.
 	"""
+	ensure_desk_user()
+	if doctype not in ALLOWED_RETURN_DOCTYPES:
+		frappe.throw(_("Invalid invoice doctype"), frappe.PermissionError)
+	frappe.has_permission(doctype, "read", original_invoice_name, throw=True)
 	return _validate_return_items(original_invoice_name, return_items, doctype)
 
 
@@ -1954,7 +1988,13 @@ def get_returnable_invoices(limit=50, pos_profile=None):
 	1. Fetch recent POS invoices (fast indexed query, no JOINs)
 	2. Filter out fully-returned ones via _filter_fully_returned
 	"""
+	ensure_desk_user()
+	if pos_profile:
+		ensure_pos_user(pos_profile)
+	frappe.has_permission("Sales Invoice", "read", throw=True)
 	from frappe.utils import add_days, today
+
+	safe_limit = min(max(cint(limit) or 50, 1), 100)
 
 	# Check return validity days from POS Settings
 	return_validity_days = 0
@@ -1966,7 +2006,7 @@ def get_returnable_invoices(limit=50, pos_profile=None):
 	si = frappe.qb.DocType("Sales Invoice")
 
 	# Over-fetch to compensate for fully-returned invoices removed in step 2
-	fetch_limit = cint(limit) * 2
+	fetch_limit = safe_limit * 2
 
 	# Step 1: fetch candidates (lightweight, no JOINs)
 	query = (
@@ -1993,7 +2033,7 @@ def get_returnable_invoices(limit=50, pos_profile=None):
 	candidates = query.run(as_dict=True)
 
 	# Step 2: filter out fully-returned invoices, then trim to requested limit
-	return _filter_fully_returned(candidates)[: cint(limit)]
+	return _filter_fully_returned(candidates)[:safe_limit]
 
 
 @frappe.whitelist()
@@ -2012,6 +2052,10 @@ def search_invoice_by_number(search_term, pos_profile=None):
 	Returns:
 	    List of matching invoices with return availability info (max 10 results)
 	"""
+	ensure_desk_user()
+	if pos_profile:
+		ensure_pos_user(pos_profile)
+	frappe.has_permission("Sales Invoice", "read", throw=True)
 	if not search_term or len(search_term) < 3:
 		return []
 
@@ -2054,6 +2098,8 @@ def check_invoice_return_validity(invoice_name):
 	- error_type: 'not_found' or 'return_period_expired' if invalid
 	- Additional context (invoice_date, days_since, allowed_days) for expired returns
 	"""
+	ensure_desk_user()
+	frappe.has_permission("Sales Invoice", "read", invoice_name, throw=True)
 	from frappe.utils import date_diff, formatdate, getdate
 
 	# Fetch only the fields needed for validation
@@ -2284,6 +2330,10 @@ def prepare_return_invoice(invoice_name, pos_opening_shift=None):
 	        - _original_invoice: Reference data from original invoice (payments, amounts)
 	        - Each item includes original_qty, already_returned, and remaining_qty
 	"""
+	ensure_desk_user()
+	frappe.has_permission("Sales Invoice", "read", invoice_name, throw=True)
+	if pos_opening_shift:
+		_ensure_opening_shift_for_invoice(pos_opening_shift, None)
 	from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_return
 	from frappe.query_builder.functions import Abs, Coalesce, Sum
 	from frappe.utils import date_diff, getdate

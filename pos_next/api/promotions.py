@@ -7,6 +7,8 @@ import frappe
 from frappe import _
 from frappe.utils import cint, cstr, flt, getdate, nowdate
 
+from pos_next.api.security import ensure_desk_user
+
 
 def check_promotion_permissions(action="read"):
 	"""
@@ -881,6 +883,10 @@ def apply_referral_code(referral_code, customer):
 	Returns:
 		dict with generated coupon information
 	"""
+	ensure_desk_user()
+	if not customer:
+		frappe.throw(_("Customer is required"))
+	frappe.has_permission("Customer", "write", customer, throw=True)
 	from pos_next.pos_next.doctype.referral_code.referral_code import apply_referral_code as apply_code
 
 	try:
@@ -891,6 +897,8 @@ def apply_referral_code(referral_code, customer):
 			"referrer_coupon": result.get("referrer_coupon"),
 			"referee_coupon": result.get("referee_coupon"),
 		}
+	except frappe.PermissionError:
+		raise
 	except Exception as e:
 		frappe.db.rollback()
 		frappe.log_error(title=_("Apply Referral Code Failed"), message=frappe.get_traceback())
@@ -900,6 +908,8 @@ def apply_referral_code(referral_code, customer):
 @frappe.whitelist()
 def get_referral_codes(company=None, include_disabled=False):
 	"""Get all referral codes with optional filters."""
+	ensure_desk_user()
+	check_promotion_permissions("read")
 	filters = {}
 
 	if company:
@@ -937,6 +947,7 @@ def get_referral_codes(company=None, include_disabled=False):
 @frappe.whitelist()
 def get_referral_details(referral_name):
 	"""Get detailed information about a specific referral code."""
+	ensure_desk_user()
 	check_promotion_permissions("read")
 
 	if not frappe.db.exists("Referral Code", referral_name):
