@@ -312,15 +312,35 @@ export const getItemWithPrice = async (itemCode, priceList) => {
 	}
 };
 
-// Cache customers
+const MAX_CACHED_CUSTOMERS = 50;
+
+// Cache customers (strictly bounded to MAX_CACHED_CUSTOMERS)
 export const cacheCustomers = async (customers) => {
 	try {
 		if (!customers || customers.length === 0) return;
 
-		await db.customers.bulkPut(customers);
-		await setSetting("customers_last_sync", Date.now());
+		const now = Date.now();
+		const incoming = customers
+			.filter((c) => c?.name && !c.disabled)
+			.slice(0, MAX_CACHED_CUSTOMERS)
+			.map((c, idx) => ({ ...c, _cached_at: now - idx }));
 
-		console.log(`Cached ${customers.length} customers`);
+		if (incoming.length > 0) {
+			await db.customers.bulkPut(incoming);
+		}
+
+		const all = await db.customers.toArray();
+		if (all.length > MAX_CACHED_CUSTOMERS) {
+			all.sort((a, b) => (b._cached_at || 0) - (a._cached_at || 0));
+			const toEvict = all.slice(MAX_CACHED_CUSTOMERS).map((c) => c.name);
+			if (toEvict.length > 0) {
+				await db.customers.bulkDelete(toEvict);
+			}
+		}
+
+		await setSetting("customers_last_sync", now);
+
+		console.log(`Cached ${incoming.length} customers (cap: ${MAX_CACHED_CUSTOMERS})`);
 		return true;
 	} catch (error) {
 		console.error("Error caching customers:", error);
