@@ -1165,6 +1165,7 @@ import { usePOSUIStore } from "@/stores/posUI";
 import { useBootstrapStore } from "@/stores/bootstrap";
 import { logger } from "@/utils/logger";
 import { canCloseShiftWithPendingExpenses } from "@/utils/shiftGuards";
+import { checkItemPrice } from "@/utils/priceValidator";
 import { shouldValidateItemStock } from "@/utils/stockValidator";
 
 // Initialize stores
@@ -2481,6 +2482,26 @@ async function handleOptionSelected(option) {
 	try {
 		if (option.type === "variant") {
 			const variant = option.data;
+
+			const priceCheck = checkItemPrice(variant, {
+				allowUserToEditRate: settingsStore.allowUserToEditRate,
+			});
+			if (!priceCheck.allowed) {
+				showError(
+					__('"{0}" has no active price in the price list and cannot be sold.', [
+						variant.item_name || variant.item_code,
+					])
+				);
+				return;
+			}
+			if (priceCheck.isWarning) {
+				showWarning(
+					__(
+						'"{0}" has no active price in the price list. Please set a rate before checkout.',
+						[variant.item_name || variant.item_code]
+					)
+				);
+			}
 
 			// Early out-of-stock guard for variants
 			// Full qty validation happens in cartStore.addItem()
