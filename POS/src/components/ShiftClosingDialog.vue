@@ -1235,6 +1235,12 @@ watch(open, async (isOpen) => {
 			showIdleWarning.value = true;
 		}, 60_000);
 
+		// Clear any stale closing data from a previous shift before reloading
+		closingData.value = null;
+		showInvoiceDetails.value = false;
+		showSuccessReport.value = false;
+		errorMessage.value = "";
+
 		// Refresh POS settings to get latest hideExpectedAmount value
 		await posSettingsStore.reloadSettings();
 		loadClosingData();
@@ -1246,6 +1252,10 @@ watch(open, async (isOpen) => {
 			clearTimeout(_idleWarningTimer);
 			_idleWarningTimer = null;
 		}
+		closingData.value = null;
+		showInvoiceDetails.value = false;
+		showSuccessReport.value = false;
+		errorMessage.value = "";
 		eodPrintFailed.value = null;
 	}
 });
