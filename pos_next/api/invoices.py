@@ -2529,6 +2529,45 @@ def _remap_foreign_payment_modes(payments_data, current_profile, original_profil
 	return payments_data
 
 
+def _net_change_from_payments(payments_data, change_amount, base_change_amount=0.0, change_account=None):
+	"""Subtract tendered change_amount from the matching payment row.
+
+	ERPNext stores the raw tendered cash amount (including change given back)
+	on Sales Invoice Payment.amount. Netting change_amount here ensures return
+	refund pre-fills default to the actual collected amount rather than tendered cash.
+	"""
+	change = flt(change_amount)
+	if not payments_data or change <= 0:
+		return payments_data
+
+	base_change = flt(base_change_amount) or change
+	target_idx = None
+
+	if change_account:
+		for idx, row in enumerate(payments_data):
+			if row.get("account") == change_account and flt(row.get("amount")) > 0:
+				target_idx = idx
+				break
+
+	if target_idx is None:
+		for idx, row in enumerate(payments_data):
+			mop = (row.get("mode_of_payment") or "").lower()
+			if "cash" in mop and flt(row.get("amount")) > 0:
+				target_idx = idx
+				break
+
+	if target_idx is None and len(payments_data) == 1 and flt(payments_data[0].get("amount")) > 0:
+		target_idx = 0
+
+	if target_idx is not None:
+		row = payments_data[target_idx]
+		row["amount"] = max(0.0, flt(row.get("amount")) - change)
+		if "base_amount" in row:
+			row["base_amount"] = max(0.0, flt(row.get("base_amount")) - base_change)
+
+	return payments_data
+
+
 @frappe.whitelist()
 def prepare_return_invoice(invoice_name, pos_opening_shift=None):
 	"""Prepare a return invoice using ERPNext's make_sales_return.
@@ -2574,6 +2613,9 @@ def prepare_return_invoice(invoice_name, pos_opening_shift=None):
 			si.is_pos,
 			si.grand_total,
 			si.paid_amount,
+			si.change_amount,
+			si.base_change_amount,
+			si.account_for_change_amount,
 			si.outstanding_amount,
 			si.customer,
 			si.customer_name,
@@ -2656,6 +2698,15 @@ def prepare_return_invoice(invoice_name, pos_opening_shift=None):
 		.where(si_payment.parent == invoice_name)
 	).run(as_dict=True)
 
+	# Net out tendered change so refund pre-fill matches actual collected amount
+	# (e.g. 251 tendered Cash on a 250 invoice with change_amount=1 -> 250).
+	payments_data = _net_change_from_payments(
+		payments_data,
+		flt(invoice_info.change_amount),
+		flt(invoice_info.base_change_amount),
+		invoice_info.account_for_change_amount,
+	)
+
 	# Cross-branch return: remap foreign payment modes to the current profile.
 	#
 	# When the original invoice's POS profile differs from the current shift's
@@ -2677,10 +2728,12 @@ def prepare_return_invoice(invoice_name, pos_opening_shift=None):
 			)
 
 	# Include original invoice data for reference (payments, amounts, etc.)
+	net_paid_amount = max(0.0, flt(invoice_info.paid_amount) - flt(invoice_info.change_amount))
 	return_dict["_original_invoice"] = {
 		"name": invoice_name,
 		"grand_total": invoice_info.grand_total,
-		"paid_amount": invoice_info.paid_amount,
+		"paid_amount": net_paid_amount,
+		"change_amount": flt(invoice_info.change_amount),
 		"outstanding_amount": invoice_info.outstanding_amount,
 		"customer": invoice_info.customer,
 		"customer_name": invoice_info.customer_name,
