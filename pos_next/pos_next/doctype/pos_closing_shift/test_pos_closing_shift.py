@@ -308,6 +308,36 @@ class TestPOSClosingShift(unittest.TestCase):
 		self.assertEqual(vat.amount, 1)
 		self.assertEqual(summary["net_total"] + vat.amount, summary["grand_total"])
 
+	def test_process_invoice_preserves_posting_time(self):
+		"""PN-146: sales and returns must expose posting_time for the Close Shift TIME column."""
+		from datetime import timedelta
+
+		summary = _empty_summary()
+		payments, taxes = [], []
+
+		sale = _invoice(
+			"ACC-SINV-2026-00299",
+			grand_total=100,
+			paid_amount=100,
+			payments=[frappe._dict({"mode_of_payment": "Cash", "amount": 100, "base_amount": 100})],
+		)
+		sale["posting_time"] = timedelta(hours=13, minutes=0)
+
+		credit_return = _invoice(
+			"ACC-SINV-2026-00300",
+			grand_total=-100,
+			paid_amount=0,
+			is_return=1,
+			payments=[],
+		)
+		credit_return["posting_time"] = timedelta(hours=13, minutes=7)
+
+		txn_sale = _process_invoice(sale, "sales_invoice", "EGP", "Cash", payments, taxes, summary)
+		txn_ret = _process_invoice(credit_return, "sales_invoice", "EGP", "Cash", payments, taxes, summary)
+
+		self.assertEqual(txn_sale["posting_time"], "13:00:00")
+		self.assertEqual(txn_ret["posting_time"], "13:07:00")
+
 
 class TestClosingShiftExpenseAggregation(FrappeTestCase):
 	"""T4 — expenses meet payment_reconciliation and total_pos_expenses.

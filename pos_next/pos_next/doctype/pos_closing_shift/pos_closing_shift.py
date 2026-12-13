@@ -496,6 +496,8 @@ def _process_invoice(invoice, invoice_field, company_currency, cash_mode, paymen
 	base_grand_total = get_base_value(invoice, "grand_total", "base_grand_total", conversion_rate)
 	base_net_total = get_base_value(invoice, "net_total", "base_net_total", conversion_rate)
 
+	posting_time = str(invoice.posting_time) if invoice.get("posting_time") is not None else ""
+
 	# Credit returns with no payment rows were added to customer credit —
 	# no money entered or left the drawer.  Skip entirely.
 	if is_return and not invoice.payments:
@@ -503,6 +505,7 @@ def _process_invoice(invoice, invoice_field, company_currency, cash_mode, paymen
 			{
 				invoice_field: invoice.name,
 				"posting_date": invoice.posting_date,
+				"posting_time": posting_time,
 				"grand_total": 0,
 				"transaction_currency": invoice.get("currency") or company_currency,
 				"transaction_amount": flt(invoice.get("grand_total")),
@@ -536,6 +539,7 @@ def _process_invoice(invoice, invoice_field, company_currency, cash_mode, paymen
 		{
 			invoice_field: invoice.name,
 			"posting_date": invoice.posting_date,
+			"posting_time": posting_time,
 			"grand_total": base_grand_total,
 			"transaction_currency": invoice.get("currency") or company_currency,
 			"transaction_amount": flt(invoice.get("grand_total")),
@@ -732,7 +736,7 @@ def make_closing_shift_from_opening(opening_shift):
 			{
 				k: v
 				for k, v in txn.items()
-				if k not in ("is_return", "return_against", "collected_amount", "outstanding_amount")
+				if k not in ("is_return", "return_against", "collected_amount", "outstanding_amount", "posting_time")
 			}
 			for txn in pos_transactions
 		],
@@ -801,7 +805,7 @@ def submit_closing_shift(closing_shift):
 		{
 			k: v
 			for k, v in txn.items()
-			if k not in ("is_return", "return_against", "collected_amount", "outstanding_amount")
+			if k not in ("is_return", "return_against", "collected_amount", "outstanding_amount", "posting_time")
 		}
 		for txn in (computed.get("pos_transactions") or [])
 	]
