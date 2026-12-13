@@ -208,3 +208,37 @@ class TestAReturnWithoutRefund(_AccountingBase):
 		self.assertEqual(gl[ret.items[0].income_account], (RATE, 0))
 		self.assertFalse([a for a in gl if a.startswith("Cash")], "no cash moved")
 		self._assert_balanced(ret.name)
+
+
+class TestReturnPaymentNetting(frappe.tests.utils.FrappeTestCase):
+	"""PN-151: verify tendered change_amount is netted out before pre-filling return refund."""
+
+	def test_net_change_from_payments_reduces_tendered_cash(self):
+		"""PN-151: tendered cash (251 on a 250 invoice, change=1) nets to 250 for return pre-fill."""
+		from pos_next.api.invoices import _net_change_from_payments
+
+		payments = [
+			frappe._dict(
+				{"mode_of_payment": "Cash", "amount": 251.0, "base_amount": 251.0, "account": "Cash - TC"}
+			)
+		]
+		netted = _net_change_from_payments(
+			payments, change_amount=1.0, base_change_amount=1.0, change_account="Cash - TC"
+		)
+		self.assertEqual(netted[0]["amount"], 250.0)
+		self.assertEqual(netted[0]["base_amount"], 250.0)
+
+		# Split payment: only the change account / cash row is reduced, card untouched.
+		split = [
+			frappe._dict(
+				{"mode_of_payment": "Credit Card", "amount": 100.0, "base_amount": 100.0, "account": "Bank - TC"}
+			),
+			frappe._dict(
+				{"mode_of_payment": "Cash", "amount": 50.0, "base_amount": 50.0, "account": "Cash - TC"}
+			),
+		]
+		netted_split = _net_change_from_payments(
+			split, change_amount=30.0, base_change_amount=30.0, change_account="Cash - TC"
+		)
+		self.assertEqual(netted_split[0]["amount"], 100.0)
+		self.assertEqual(netted_split[1]["amount"], 20.0)

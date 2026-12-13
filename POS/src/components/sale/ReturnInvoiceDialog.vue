@@ -1347,7 +1347,19 @@ const loadPaymentMethodsResource = createResource({
 			// to validate and remap any foreign modes from cross-branch
 			// returns. See initializePaymentsFromInvoice() JSDoc for details.
 			if (originalInvoice.value) {
-				initializePaymentsFromInvoice();
+				if (refundPayments.value.length > 0) {
+					const defaultMode = paymentMethods.value[0]?.mode_of_payment || "";
+					const currentModes = new Set(
+						paymentMethods.value.map((m) => m.mode_of_payment)
+					);
+					refundPayments.value.forEach((payment) => {
+						if (!currentModes.has(payment.mode_of_payment)) {
+							payment.mode_of_payment = defaultMode;
+						}
+					});
+				} else {
+					initializePaymentsFromInvoice();
+				}
 			}
 		}
 	},
@@ -1769,12 +1781,17 @@ watch(normalizedSearchTerm, (searchTerm) => {
 
 // Auto-populate payment amount when return total changes (single payment only)
 watch(returnTotal, (newTotal) => {
-	if (!returnModal.visible || !showDialog.value || isOriginalCreditSale.value) return;
-	if (refundPayments.value.length !== 1 || newTotal <= 0) return;
+	if (!returnModal.visible || isOriginalCreditSale.value || addToCustomerCredit.value) return;
+	if (refundPayments.value.length !== 1) return;
+
+	if (newTotal <= 0) {
+		refundPayments.value[0].amount = 0;
+		return;
+	}
 
 	refundPayments.value[0].amount = isPartiallyPaid.value
 		? roundCurrency(maxRefundableAmount.value)
-		: newTotal;
+		: roundCurrency(newTotal);
 });
 
 // Methods
@@ -1869,8 +1886,14 @@ function initializePaymentsFromInvoice() {
 
 	const defaultMode = paymentMethods.value[0]?.mode_of_payment || "";
 
-	const invoicePayments = originalInvoice.value?.payments;
-	if (invoicePayments?.length) {
+	const invoicePayments = (originalInvoice.value?.payments || []).filter(
+		(payment) => Math.abs(Number(payment.amount) || 0) > 0
+	);
+	const targetRefundAmount = isPartiallyPaid.value
+		? roundCurrency(maxRefundableAmount.value)
+		: roundCurrency(returnTotal.value);
+
+	if (invoicePayments.length) {
 		// Only remap when paymentMethods are loaded. When null (not yet loaded),
 		// the backend has already remapped via _remap_foreign_payment_modes,
 		// so the modes are safe to use as-is.
@@ -1883,13 +1906,18 @@ function initializePaymentsFromInvoice() {
 				currentModes && !currentModes.has(payment.mode_of_payment)
 					? defaultMode
 					: payment.mode_of_payment,
-			amount: isPartiallyPaid.value ? 0 : Math.abs(payment.amount),
+			amount:
+				invoicePayments.length === 1
+					? targetRefundAmount
+					: isPartiallyPaid.value
+						? 0
+						: roundCurrency(Math.abs(payment.amount)),
 		}));
 	} else {
 		refundPayments.value = [
 			{
 				mode_of_payment: defaultMode,
-				amount: 0,
+				amount: targetRefundAmount,
 			},
 		];
 	}

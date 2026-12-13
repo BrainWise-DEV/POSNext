@@ -56,7 +56,7 @@
 									{{ __("Duration") }}
 								</div>
 								<div class="text-base md:text-lg font-semibold text-gray-900">
-									{{ getShiftDuration() }}
+									{{ shiftDuration }}
 								</div>
 							</div>
 						</div>
@@ -355,7 +355,7 @@
 									>
 										<span>{{ invoice.customer }}</span>
 										<span class="text-gray-500">{{
-											formatTime(invoice.posting_date)
+											formatTime(invoice.posting_time || invoice.creation)
 										}}</span>
 									</div>
 								</div>
@@ -461,7 +461,7 @@
 											<td
 												class="text-start px-6 py-4 whitespace-nowrap text-sm text-gray-500"
 											>
-												{{ formatTime(invoice.posting_date) }}
+												{{ formatTime(invoice.posting_time || invoice.creation) }}
 											</td>
 											<td class="text-start px-6 py-4 whitespace-nowrap">
 												<span
@@ -1182,6 +1182,7 @@ import { useToast } from "../composables/useToast";
 import { usePOSSettingsStore } from "../stores/posSettings";
 import { usePOSShiftStore } from "../stores/posShift";
 import { printEODReport } from "../utils/printEod";
+import { computeShiftDurationMs } from "../utils/shiftDuration";
 import TranslatedHTML from "./common/TranslatedHTML.vue";
 
 const props = defineProps({
@@ -1234,6 +1235,12 @@ watch(open, async (isOpen) => {
 			showIdleWarning.value = true;
 		}, 60_000);
 
+		// Clear any stale closing data from a previous shift before reloading
+		closingData.value = null;
+		showInvoiceDetails.value = false;
+		showSuccessReport.value = false;
+		errorMessage.value = "";
+
 		// Refresh POS settings to get latest hideExpectedAmount value
 		await posSettingsStore.reloadSettings();
 		loadClosingData();
@@ -1245,6 +1252,10 @@ watch(open, async (isOpen) => {
 			clearTimeout(_idleWarningTimer);
 			_idleWarningTimer = null;
 		}
+		closingData.value = null;
+		showInvoiceDetails.value = false;
+		showSuccessReport.value = false;
+		errorMessage.value = "";
 		eodPrintFailed.value = null;
 	}
 });
@@ -1473,10 +1484,19 @@ function sumTransactions(field) {
 	return rows.reduce((sum, r) => sum + Number(r[field] || 0), 0);
 }
 
-// Money actually taken during the shift.
+// Money actually taken during the shift (invoice payments + standalone shift Payment Entries).
 const collectedAmount = computed(() => {
 	if (!closingData.value) return 0;
-	return Number(closingData.value.collected_amount ?? sumTransactions("collected_amount"));
+	if (closingData.value.collected_amount !== undefined && closingData.value.collected_amount !== null) {
+		return Number(closingData.value.collected_amount);
+	}
+	const paymentEntriesTotal = Array.isArray(closingData.value.pos_payments)
+		? closingData.value.pos_payments.reduce(
+				(sum, p) => sum + Number(p.paid_amount || 0),
+				0
+			)
+		: 0;
+	return sumTransactions("collected_amount") + paymentEntriesTotal;
 });
 
 // Invoiced value still owed by customers (credit and partially-paid sales).
@@ -1511,13 +1531,9 @@ function getSalesForPayment(payment) {
 	);
 }
 
-function getShiftDuration() {
-	if (!closingData.value || !closingData.value.period_start_date) return __("N/A");
-
-	// Use the same timezone-safe approach as the header timer
-	const { _initialElapsedMs, _receivedAt } = shiftState.value;
-	const diff = _initialElapsedMs + (Date.now() - (_receivedAt || Date.now()));
-	if (diff < 0) return __("N/A");
+const shiftDuration = computed(() => {
+	const diff = computeShiftDurationMs(closingData.value, shiftState.value);
+	if (diff === null || diff < 0) return __("N/A");
 
 	const days = Math.floor(diff / (1000 * 60 * 60 * 24));
 	const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
@@ -1531,7 +1547,7 @@ function getShiftDuration() {
 		return __("{0}h {1}m", [hours, minutes]);
 	}
 	return __("{0}m", [minutes]);
-}
+});
 
 function getPaymentIcon(method) {
 	const methodLower = method.toLowerCase();

@@ -85,6 +85,12 @@
 										{{ formatCurrency(matchedVariant.rate || 0) }}
 									</p>
 									<p
+										v-if="isItemMissingPrice(matchedVariant.data)"
+										class="text-[11px] font-medium text-amber-700"
+									>
+										{{ __("No price") }}
+									</p>
+									<p
 										class="text-xs"
 										:class="
 											(matchedVariant.stock ??
@@ -410,6 +416,7 @@ import TranslatedHTML from "../common/TranslatedHTML.vue";
 import PickerDialogFooter from "./PickerDialogFooter.vue";
 import { usePickerEnter } from "@/composables/useKeyboardShortcuts";
 import { getDistinctUoms } from "@/utils/itemUoms";
+import { isItemMissingPrice } from "@/utils/priceValidator";
 import { offlineState } from "@/utils/offline/offlineState";
 import { getCachedVariants, cacheItems } from "@/utils/offline/items";
 
@@ -761,8 +768,8 @@ function buildUomOptions() {
 function getUomPrice(uom, conversionFactor) {
 	if (!props.item) return 0;
 
-	// Check if we have UOM-specific prices
-	if (props.item.uom_prices && props.item.uom_prices[uom]) {
+	// Check if we have UOM-specific prices (preserve explicit 0.0 prices)
+	if (props.item.uom_prices && Object.hasOwn(props.item.uom_prices, uom)) {
 		return props.item.uom_prices[uom];
 	}
 
