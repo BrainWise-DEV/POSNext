@@ -871,13 +871,38 @@ def _ensure_account_name(account, label):
 	return account_name
 
 
-def _resolve_payment_account(mode_of_payment, company):
-	"""Return the configured cash/bank account for a mode of payment.
+def _get_company_default_cash_account(company):
+	"""Return Company.default_cash_account only if it is an active, non-group Cash ledger for company."""
+	if not company:
+		return None
 
-	Only uses Mode of Payment Account. POS Payment Method has no default_account
-	field (ERPNext v15), and get_cash_payment_methods already filters modes via
-	that join — so profile fallbacks here can only fire on the misconfig path.
-	Does not fall back to an arbitrary company Cash/Bank ledger.
+	default_cash = frappe.db.get_value("Company", company, "default_cash_account")
+	if not default_cash:
+		return None
+
+	account = frappe.db.get_value(
+		"Account",
+		default_cash,
+		["name", "company", "account_type", "is_group", "disabled"],
+		as_dict=True,
+	)
+	if (
+		account
+		and account.get("company") == company
+		and account.get("account_type") == "Cash"
+		and not cint(account.get("is_group"))
+		and not cint(account.get("disabled"))
+	):
+		return account.get("name")
+	return None
+
+
+def _resolve_payment_account(mode_of_payment, company):
+	"""Return the configured cash account for a mode of payment.
+
+	Uses Mode of Payment Account first; for Cash-type modes without a company
+	override row, falls back to the validated Company.default_cash_account
+	(matching standard ERPNext POS invoice behavior).
 	"""
 	account = frappe.db.get_value(
 		"Mode of Payment Account",
@@ -886,6 +911,12 @@ def _resolve_payment_account(mode_of_payment, company):
 	)
 	if account:
 		return account
+
+	mop_type = frappe.db.get_value("Mode of Payment", mode_of_payment, "type")
+	if mop_type == "Cash":
+		company_cash = _get_company_default_cash_account(company)
+		if company_cash:
+			return company_cash
 
 	frappe.throw(
 		_(
@@ -897,11 +928,36 @@ def _resolve_payment_account(mode_of_payment, company):
 
 
 def get_cash_payment_methods(pos_profile):
-	"""Return POS Profile payment methods whose ledger is a Cash account."""
+	"""Return POS Profile payment methods whose ledger is a Cash account.
+
+	Includes Cash-type modes that rely on Company.default_cash_account when no
+	Mode of Payment Account row is configured for the company.
+	"""
 	from pos_next.api.pos_profile import get_payment_methods
 
 	methods = get_payment_methods(pos_profile) or []
-	return [method for method in methods if (method.get("account_type") or "") == "Cash"]
+	cash_methods = []
+	company_cash_checked = False
+	company_cash_account = None
+
+	for method in methods:
+		account_type = method.get("account_type") or ""
+		if account_type == "Cash":
+			cash_methods.append(method)
+			continue
+
+		if not account_type and (method.get("type") or "") == "Cash":
+			if not company_cash_checked:
+				company = frappe.db.get_value("POS Profile", pos_profile, "company")
+				company_cash_account = _get_company_default_cash_account(company)
+				company_cash_checked = True
+			if company_cash_account:
+				enriched = dict(method)
+				enriched["default_account"] = company_cash_account
+				enriched["account_type"] = "Cash"
+				cash_methods.append(enriched)
+
+	return cash_methods
 
 
 def validate_employee(employee, company):

@@ -304,6 +304,19 @@
 												icon="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"
 												required
 											/>
+											<p
+												v-if="
+													!dialogDataResource.loading &&
+													paymentMethodOptions.length === 0
+												"
+												class="mt-1.5 text-xs text-amber-700 text-start"
+											>
+												{{
+													__(
+														"No Cash payment mode with a Cash account is configured for this POS Profile."
+													)
+												}}
+											</p>
 										</div>
 
 										<div>
@@ -1214,6 +1227,16 @@ const paymentMethodOptions = computed(() =>
 		label: method.mode_of_payment,
 		value: method.mode_of_payment,
 	}))
+);
+
+watch(
+	paymentMethodOptions,
+	(options) => {
+		if (!form.mode_of_payment && options.length === 1) {
+			form.mode_of_payment = options[0].value;
+		}
+	},
+	{ immediate: true }
 );
 
 const currentCashierName = computed(() => userData.getDisplayName() || "—");
