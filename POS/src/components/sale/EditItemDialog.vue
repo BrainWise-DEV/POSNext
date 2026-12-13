@@ -1302,6 +1302,27 @@ function updateItem() {
 			);
 			return;
 		}
+	} else if (settingsStore.allowUserToEditItemDiscount) {
+		const maxDiscount = settingsStore.maxDiscountAllowed;
+		if (maxDiscount > 0) {
+			const effectiveDiscountPercent =
+				discountType.value === "percentage"
+					? Number(discountPercentage) || 0
+					: calculatedSubtotal.value > 0
+						? ((Number(discountAmount) || 0) / calculatedSubtotal.value) * 100
+						: 0;
+			const roundedDiscount = Math.round(effectiveDiscountPercent * 100) / 100;
+
+			if (roundedDiscount > maxDiscount) {
+				showError(
+					__("Item discount of {0}% exceeds maximum allowed discount of {1}%", [
+						roundedDiscount.toFixed(2),
+						maxDiscount,
+					])
+				);
+				return;
+			}
+		}
 	}
 
 	const selectedSp = localSalesPerson.value || null;
