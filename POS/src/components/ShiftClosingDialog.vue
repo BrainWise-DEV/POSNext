@@ -56,7 +56,7 @@
 									{{ __("Duration") }}
 								</div>
 								<div class="text-base md:text-lg font-semibold text-gray-900">
-									{{ getShiftDuration() }}
+									{{ shiftDuration }}
 								</div>
 							</div>
 						</div>
@@ -1182,6 +1182,7 @@ import { useToast } from "../composables/useToast";
 import { usePOSSettingsStore } from "../stores/posSettings";
 import { usePOSShiftStore } from "../stores/posShift";
 import { printEODReport } from "../utils/printEod";
+import { computeShiftDurationMs } from "../utils/shiftDuration";
 import TranslatedHTML from "./common/TranslatedHTML.vue";
 
 const props = defineProps({
@@ -1511,13 +1512,9 @@ function getSalesForPayment(payment) {
 	);
 }
 
-function getShiftDuration() {
-	if (!closingData.value || !closingData.value.period_start_date) return __("N/A");
-
-	// Use the same timezone-safe approach as the header timer
-	const { _initialElapsedMs, _receivedAt } = shiftState.value;
-	const diff = _initialElapsedMs + (Date.now() - (_receivedAt || Date.now()));
-	if (diff < 0) return __("N/A");
+const shiftDuration = computed(() => {
+	const diff = computeShiftDurationMs(closingData.value, shiftState.value);
+	if (diff === null || diff < 0) return __("N/A");
 
 	const days = Math.floor(diff / (1000 * 60 * 60 * 24));
 	const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
@@ -1531,7 +1528,7 @@ function getShiftDuration() {
 		return __("{0}h {1}m", [hours, minutes]);
 	}
 	return __("{0}m", [minutes]);
-}
+});
 
 function getPaymentIcon(method) {
 	const methodLower = method.toLowerCase();
