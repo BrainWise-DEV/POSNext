@@ -790,17 +790,17 @@
 		</div>
 
 		<!-- Cart Items -->
-		<div class="flex-1 overflow-y-auto p-0.5 sm:p-1.5 bg-gray-50">
+		<div class="flex-1 min-h-0 overflow-y-auto p-0.5 sm:p-1.5 bg-gray-50">
 			<div
 				v-if="items.length === 0"
-				class="flex flex-col items-center justify-center min-h-full px-3 sm:px-4 py-6"
+				class="flex flex-col items-center justify-center min-h-full px-3 sm:px-4 pt-2 pb-4 sm:pt-3 sm:pb-5"
 			>
 				<!-- Empty Cart Icon & Message -->
 				<div
-					class="w-14 h-14 sm:w-16 sm:h-16 bg-gray-100 rounded-full flex items-center justify-center mb-3"
+					class="w-10 h-10 sm:w-11 sm:h-11 bg-gray-100 rounded-full flex items-center justify-center mb-1.5"
 				>
 					<svg
-						class="h-7 w-7 sm:h-8 sm:w-8 text-gray-400"
+						class="h-5 w-5 sm:h-6 sm:w-6 text-gray-400"
 						fill="none"
 						stroke="currentColor"
 						viewBox="0 0 24 24"
@@ -813,27 +813,27 @@
 						/>
 					</svg>
 				</div>
-				<p class="text-xs sm:text-sm font-semibold text-gray-900 mb-1">
+				<p class="text-xs sm:text-sm font-semibold text-gray-900 mb-0.5">
 					{{ __("Your cart is empty") }}
 				</p>
-				<p class="text-[10px] sm:text-xs text-gray-500 mb-5 sm:mb-6">
+				<p class="text-[10px] sm:text-xs text-gray-500 mb-3">
 					{{ __("Select items to start or choose a quick action") }}
 				</p>
 
 				<!-- Quick Actions Grid -->
-				<div class="grid grid-cols-2 gap-2 sm:gap-2.5 w-full max-w-lg">
+				<div class="grid grid-cols-2 gap-2 w-full max-w-lg pb-2">
 					<!-- View Shift -->
 					<button
 						type="button"
 						@click="$emit('view-shift')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-blue-300 hover:bg-blue-50 active:bg-blue-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-blue-300 hover:bg-blue-50 active:bg-blue-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('View current shift details')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-blue-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-blue-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-blue-50 rounded-full flex items-center justify-center group-hover:bg-blue-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-blue-600"
+								class="w-4 h-4 text-blue-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -852,7 +852,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("View Shift")
 						}}</span>
 					</button>
@@ -861,14 +861,14 @@
 					<button
 						type="button"
 						@click="$emit('show-drafts')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-purple-300 hover:bg-purple-50 active:bg-purple-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-purple-300 hover:bg-purple-50 active:bg-purple-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('Draft Invoices')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-purple-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-purple-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-purple-50 rounded-full flex items-center justify-center group-hover:bg-purple-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-purple-600"
+								class="w-4 h-4 text-purple-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -881,7 +881,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("Draft Invoices")
 						}}</span>
 					</button>
@@ -890,14 +890,14 @@
 					<button
 						type="button"
 						@click="$emit('show-history')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-gray-300 hover:bg-gray-50 active:bg-gray-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-gray-300 hover:bg-gray-50 active:bg-gray-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('View invoice history')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-gray-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-gray-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-gray-50 rounded-full flex items-center justify-center group-hover:bg-gray-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-gray-600"
+								class="w-4 h-4 text-gray-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -910,7 +910,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("Invoice History")
 						}}</span>
 					</button>
@@ -919,14 +919,14 @@
 					<button
 						type="button"
 						@click="$emit('show-return')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-red-300 hover:bg-red-50 active:bg-red-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-red-300 hover:bg-red-50 active:bg-red-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('Process return invoice')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-red-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-red-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-red-50 rounded-full flex items-center justify-center group-hover:bg-red-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-red-600"
+								class="w-4 h-4 text-red-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -939,7 +939,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("Return Invoice")
 						}}</span>
 					</button>
@@ -949,14 +949,14 @@
 						v-if="allowPosExpense"
 						type="button"
 						@click="$emit('show-expense')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-amber-300 hover:bg-amber-50 active:bg-amber-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-amber-300 hover:bg-amber-50 active:bg-amber-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('Record POS expense')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-amber-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-amber-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-amber-50 rounded-full flex items-center justify-center group-hover:bg-amber-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-amber-600"
+								class="w-4 h-4 text-amber-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -969,7 +969,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("POS Expense")
 						}}</span>
 					</button>
@@ -978,14 +978,14 @@
 					<button
 						type="button"
 						@click="$emit('close-shift')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-orange-300 hover:bg-orange-50 active:bg-orange-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-orange-300 hover:bg-orange-50 active:bg-orange-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('Close current shift')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-orange-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-orange-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-orange-50 rounded-full flex items-center justify-center group-hover:bg-orange-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-orange-600"
+								class="w-4 h-4 text-orange-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -998,7 +998,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("Close Shift")
 						}}</span>
 					</button>
@@ -1007,14 +1007,14 @@
 					<button
 						type="button"
 						@click="$emit('create-customer', '')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-green-300 hover:bg-green-50 active:bg-green-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-green-300 hover:bg-green-50 active:bg-green-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('Create new customer')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-green-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-green-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-green-50 rounded-full flex items-center justify-center group-hover:bg-green-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-green-600"
+								class="w-4 h-4 text-green-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -1027,7 +1027,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("Create Customer")
 						}}</span>
 					</button>
@@ -1036,14 +1036,14 @@
 					<button
 						type="button"
 						@click="$emit('show-shift-history')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-indigo-300 hover:bg-indigo-50 active:bg-indigo-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-indigo-300 hover:bg-indigo-50 active:bg-indigo-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('View shift history')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-indigo-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-indigo-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-indigo-50 rounded-full flex items-center justify-center group-hover:bg-indigo-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-indigo-600"
+								class="w-4 h-4 text-indigo-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -1056,7 +1056,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("Shift History")
 						}}</span>
 					</button>
