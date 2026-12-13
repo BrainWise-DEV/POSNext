@@ -14,7 +14,7 @@ from pos_next.pos_next.doctype.wallet_transaction import wallet_transaction as w
 
 
 class TestCustomersAndWalletSecurity(FrappeTestCase):
-	def test_get_customers_caps_limit_zero_and_large_limit(self):
+	def test_get_customers_rejects_non_positive_and_caps_large_limit(self):
 		with (
 			patch("pos_next.api.customers.ensure_desk_user", return_value="cashier@example.com"),
 			patch("pos_next.api.customers.ensure_pos_user", return_value="cashier@example.com"),
@@ -22,15 +22,13 @@ class TestCustomersAndWalletSecurity(FrappeTestCase):
 			patch("pos_next.api.customers.frappe.get_cached_doc", return_value=frappe._dict()),
 			patch("pos_next.api.customers.frappe.get_list", return_value=[]) as mock_get_list,
 		):
-			customers.get_customers(pos_profile="Main POS", limit=0)
-			self.assertEqual(
-				mock_get_list.call_args.kwargs["limit_page_length"], customers.MAX_CUSTOMERS_LIMIT
-			)
+			with self.assertRaises(frappe.ValidationError):
+				customers.get_customers(pos_profile="Main POS", limit=0)
+			mock_get_list.assert_not_called()
 
-			customers.get_customers(pos_profile="Main POS", limit=-5)
-			self.assertEqual(
-				mock_get_list.call_args.kwargs["limit_page_length"], customers.MAX_CUSTOMERS_LIMIT
-			)
+			with self.assertRaises(frappe.ValidationError):
+				customers.get_customers(pos_profile="Main POS", limit=-5)
+			mock_get_list.assert_not_called()
 
 			customers.get_customers(pos_profile="Main POS", limit=999999)
 			self.assertEqual(

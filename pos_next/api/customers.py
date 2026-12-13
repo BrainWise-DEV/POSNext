@@ -284,7 +284,9 @@ def get_customers(search_term="", pos_profile=None, limit=20, modified_since=Non
 
 		fields = ["name", "customer_name", "mobile_no", "email_id", "disabled", *EMAIL_VERIFICATION_FIELDS]
 		parsed_limit = cint(limit)
-		customer_limit = min(parsed_limit, MAX_CUSTOMERS_LIMIT) if parsed_limit > 0 else MAX_CUSTOMERS_LIMIT
+		if parsed_limit <= 0:
+			frappe.throw(_("Limit must be a positive integer"), frappe.ValidationError)
+		customer_limit = min(parsed_limit, MAX_CUSTOMERS_LIMIT)
 
 		search_term = (search_term or "").strip()
 		if search_term:
