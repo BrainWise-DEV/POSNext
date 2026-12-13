@@ -299,10 +299,87 @@ class TestServerSidePricing(FrappeTestCase):
 		with (
 			patch("pos_next.api.pricing.resolve_server_item_price", return_value=100.0),
 			patch("pos_next.api.pricing._has_active_friends_and_family_discount", return_value=0.0),
+			patch("pos_next.api.pricing._max_transaction_pricing_rule_discount", return_value=(0.0, 0.0)),
 		):
 			with self.assertRaises(frappe.ValidationError):
 				pricing.enforce_server_side_pricing(
 					doc,
+					pos_profile="Main POS",
+					pos_profile_doc=self.profile_doc,
+					pos_settings_cache=self.strict_settings,
+				)
+
+	def test_transaction_pricing_rule_allows_matching_discount_and_rejects_excess_or_unqualified(self):
+		txn_rule = frappe._dict(
+			name="TXN-10",
+			company="Test Co",
+			valid_from="2026-01-01",
+			valid_upto="2026-12-31",
+			min_qty=0,
+			max_qty=0,
+			min_amt=100.0,
+			max_amt=0,
+			rate_or_discount="Discount Percentage",
+			discount_percentage=10.0,
+			discount_amount=0,
+			applicable_for=None,
+			customer=None,
+			customer_group=None,
+			territory=None,
+			coupon_code_based=0,
+		)
+
+		# Qualified cart (130 >= 100) with matching 10% transaction discount -> allowed
+		valid_doc = _make_invoice_doc(
+			[{"item_code": "ITEM-1", "qty": 1, "rate": 130.0}],
+			additional_discount_percentage=10.0,
+			discount_amount=13.0,
+		)
+		with (
+			patch("pos_next.api.pricing.resolve_server_item_price", return_value=130.0),
+			patch("pos_next.api.pricing._has_active_friends_and_family_discount", return_value=0.0),
+			patch("pos_next.api.pricing.frappe.get_all", return_value=[txn_rule]),
+		):
+			pricing.enforce_server_side_pricing(
+				valid_doc,
+				pos_profile="Main POS",
+				pos_profile_doc=self.profile_doc,
+				pos_settings_cache=self.strict_settings,
+			)
+
+		# Tampered percentage above rule (25% > 10%) -> rejected
+		tampered_doc = _make_invoice_doc(
+			[{"item_code": "ITEM-1", "qty": 1, "rate": 130.0}],
+			additional_discount_percentage=25.0,
+			discount_amount=32.5,
+		)
+		with (
+			patch("pos_next.api.pricing.resolve_server_item_price", return_value=130.0),
+			patch("pos_next.api.pricing._has_active_friends_and_family_discount", return_value=0.0),
+			patch("pos_next.api.pricing.frappe.get_all", return_value=[txn_rule]),
+		):
+			with self.assertRaises(frappe.ValidationError):
+				pricing.enforce_server_side_pricing(
+					tampered_doc,
+					pos_profile="Main POS",
+					pos_profile_doc=self.profile_doc,
+					pos_settings_cache=self.strict_settings,
+				)
+
+		# Cart below min_amt (80 < 100) -> rejected
+		below_min_doc = _make_invoice_doc(
+			[{"item_code": "ITEM-1", "qty": 1, "rate": 80.0}],
+			additional_discount_percentage=10.0,
+			discount_amount=8.0,
+		)
+		with (
+			patch("pos_next.api.pricing.resolve_server_item_price", return_value=80.0),
+			patch("pos_next.api.pricing._has_active_friends_and_family_discount", return_value=0.0),
+			patch("pos_next.api.pricing.frappe.get_all", return_value=[txn_rule]),
+		):
+			with self.assertRaises(frappe.ValidationError):
+				pricing.enforce_server_side_pricing(
+					below_min_doc,
 					pos_profile="Main POS",
 					pos_profile_doc=self.profile_doc,
 					pos_settings_cache=self.strict_settings,

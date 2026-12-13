@@ -272,6 +272,131 @@ def _max_pricing_rule_discount_amount(
 	return min(total_discount, server_price_list_rate)
 
 
+def _max_transaction_pricing_rule_discount(
+	invoice_doc,
+	subtotal: float,
+	company: str | None,
+	posting_date: str | None,
+	customer: str | None = None,
+	ignore_pricing_rule: int = 0,
+) -> tuple[float, float]:
+	"""Return ``(max_pct, max_amount)`` authorized by active Transaction-level Pricing Rules.
+
+	Evaluates company, date window, coupon gating, customer/group/territory scope, and
+	qty/amount thresholds server-side so callers cannot claim arbitrary header discounts
+	when ``allow_user_to_edit_additional_discount`` is disabled on POS Settings.
+	"""
+	if cint(ignore_pricing_rule) or subtotal <= 0:
+		return 0.0, 0.0
+
+	ref_date = getdate(posting_date or nowdate())
+	rules = frappe.get_all(
+		"Pricing Rule",
+		filters={
+			"selling": 1,
+			"disable": 0,
+			"apply_on": "Transaction",
+			"price_or_product_discount": "Price",
+		},
+		fields=[
+			"name",
+			"company",
+			"valid_from",
+			"valid_upto",
+			"min_qty",
+			"max_qty",
+			"min_amt",
+			"max_amt",
+			"rate_or_discount",
+			"discount_percentage",
+			"discount_amount",
+			"applicable_for",
+			"customer",
+			"customer_group",
+			"territory",
+			"coupon_code_based",
+		],
+	)
+	if not rules:
+		return 0.0, 0.0
+
+	total_qty = sum(
+		flt(i.get("qty")) for i in invoice_doc.get("items", []) if not cint(i.get("is_free_item"))
+	)
+	invoice_coupon = invoice_doc.get("coupon_code")
+	customer_meta = None
+
+	def _get_customer_meta():
+		nonlocal customer_meta
+		if customer_meta is None:
+			if customer:
+				customer_meta = (
+					frappe.db.get_value(
+						"Customer", customer, ["customer_group", "territory"], as_dict=True
+					)
+					or frappe._dict()
+				)
+			else:
+				customer_meta = frappe._dict()
+		return customer_meta
+
+	max_pct = 0.0
+	max_amt = 0.0
+	for rule in rules:
+		if company and rule.get("company") and rule.company != company:
+			continue
+		if rule.get("valid_from") and getdate(rule.valid_from) > ref_date:
+			continue
+		if rule.get("valid_upto") and getdate(rule.valid_upto) < ref_date:
+			continue
+		if cint(rule.get("coupon_code_based")) and not invoice_coupon:
+			continue
+
+		applicable_for = rule.get("applicable_for")
+		if applicable_for == "Customer" and rule.get("customer"):
+			if not customer or rule.customer != customer:
+				continue
+		elif applicable_for == "Customer Group" and rule.get("customer_group"):
+			cust_group = _get_customer_meta().get("customer_group")
+			if not cust_group or cust_group != rule.customer_group:
+				continue
+		elif applicable_for == "Territory" and rule.get("territory"):
+			cust_territory = _get_customer_meta().get("territory")
+			if not cust_territory or cust_territory != rule.territory:
+				continue
+
+		min_qty = flt(rule.get("min_qty"))
+		max_qty = flt(rule.get("max_qty"))
+		if min_qty > 0 and total_qty < min_qty - 0.0001:
+			continue
+		if max_qty > 0 and total_qty > max_qty + 0.0001:
+			continue
+
+		min_amt = flt(rule.get("min_amt"))
+		max_amt_cap = flt(rule.get("max_amt"))
+		if min_amt > 0 and subtotal < min_amt - PRICE_ROUNDING_EPSILON:
+			continue
+		if max_amt_cap > 0 and subtotal > max_amt_cap + PRICE_ROUNDING_EPSILON:
+			continue
+
+		kind = rule.get("rate_or_discount")
+		if kind == "Discount Percentage":
+			pct = max(0.0, min(flt(rule.get("discount_percentage")), 100.0))
+			amt = subtotal * (pct / 100.0)
+		elif kind == "Discount Amount":
+			amt = min(max(0.0, flt(rule.get("discount_amount"))), subtotal)
+			pct = (amt / subtotal) * 100.0 if subtotal > 0 else 0.0
+		else:
+			continue
+
+		if pct > max_pct:
+			max_pct = pct
+		if amt > max_amt:
+			max_amt = amt
+
+	return max_pct, max_amt
+
+
 def _max_coupon_discount_amount(
 	server_price_list_rate: float,
 	coupon_code: str | None,
@@ -591,13 +716,38 @@ def enforce_server_side_pricing(
 		has_valid_coupon = bool(invoice_coupon) and _max_coupon_discount_amount(
 			100.0, invoice_coupon, customer=customer, company=company
 		) > 0
-		if not allow_additional_discount and not has_valid_coupon and not is_offline_sync:
+		subtotal = sum(flt(i.qty) * flt(i.rate) for i in invoice_doc.get("items", []))
+		max_txn_pct, max_txn_amt = _max_transaction_pricing_rule_discount(
+			invoice_doc,
+			subtotal=subtotal,
+			company=company,
+			posting_date=posting_date,
+			customer=customer,
+			ignore_pricing_rule=cint(pos_profile_doc.get("ignore_pricing_rule")) if pos_profile_doc else 0,
+		)
+		if add_disc_pct > 0:
+			# When additional_discount_percentage is set, ERPNext recomputes discount_amount
+			# server-side in calculate_taxes_and_totals.set_discount_amount().
+			covered_by_txn_rule = max_txn_pct > 0 and add_disc_pct <= max_txn_pct + 0.01
+		else:
+			covered_by_txn_rule = max_txn_amt > 0 and add_disc_amt <= max_txn_amt + PRICE_ROUNDING_EPSILON
+
+		if (
+			not allow_additional_discount
+			and not has_valid_coupon
+			and not covered_by_txn_rule
+			and not is_offline_sync
+		):
 			frappe.throw(
 				_("Additional invoice discount is not allowed for this POS Profile"),
 				frappe.ValidationError,
 			)
-		if allow_additional_discount and max_discount_allowed > 0 and not has_valid_coupon:
-			subtotal = sum(flt(i.qty) * flt(i.rate) for i in invoice_doc.get("items", []))
+		if (
+			allow_additional_discount
+			and max_discount_allowed > 0
+			and not has_valid_coupon
+			and not covered_by_txn_rule
+		):
 			effective_pct = (
 				add_disc_pct
 				if add_disc_pct > 0
