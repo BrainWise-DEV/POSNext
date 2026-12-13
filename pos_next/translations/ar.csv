@@ -2076,3 +2076,7 @@ Points applied: {0}. Please pay remaining {1} with {2},تم خصم النقاط:
 "Another POS tab is completing a sale. Wait for it to finish, or close it, then press pay again.","هناك تبويب آخر لنقطة البيع يُكمل عملية بيع الآن. انتظر حتى ينتهي أو أغلقه، ثم اضغط على الدفع مرة أخرى.",""
 "{0} customers found","تم العثور على {0} عميل",""
 "Searching customers...","جاري البحث عن العملاء...",""
+"No price","بدون سعر",""
+"No active price in this POS Profile price list","لا يوجد سعر فعّال في قائمة أسعار ملف نقطة البيع",""
+"""{0}"" has no active price in the price list and cannot be sold.","الصنف ""{0}"" ليس له سعر فعّال في قائمة الأسعار ولا يمكن بيعه.",""
+"""{0}"" has no active price in the price list. Please set a rate before checkout.","الصنف ""{0}"" ليس له سعر فعّال في قائمة الأسعار. يرجى تحديد السعر قبل إتمام البيع.",""
