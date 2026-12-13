@@ -1474,10 +1474,19 @@ function sumTransactions(field) {
 	return rows.reduce((sum, r) => sum + Number(r[field] || 0), 0);
 }
 
-// Money actually taken during the shift.
+// Money actually taken during the shift (invoice payments + standalone shift Payment Entries).
 const collectedAmount = computed(() => {
 	if (!closingData.value) return 0;
-	return Number(closingData.value.collected_amount ?? sumTransactions("collected_amount"));
+	if (closingData.value.collected_amount !== undefined && closingData.value.collected_amount !== null) {
+		return Number(closingData.value.collected_amount);
+	}
+	const paymentEntriesTotal = Array.isArray(closingData.value.pos_payments)
+		? closingData.value.pos_payments.reduce(
+				(sum, p) => sum + Number(p.paid_amount || 0),
+				0
+			)
+		: 0;
+	return sumTransactions("collected_amount") + paymentEntriesTotal;
 });
 
 // Invoiced value still owed by customers (credit and partially-paid sales).

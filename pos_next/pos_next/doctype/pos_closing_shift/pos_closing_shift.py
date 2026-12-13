@@ -693,6 +693,7 @@ def make_closing_shift_from_opening(opening_shift):
 		)
 		amount = get_base_value(py, "paid_amount", "base_paid_amount")
 		_aggregate_payment(payments, py.mode_of_payment, amount)
+		summary["collected_total"] += amount
 
 	# Process POS Expenses — reduce expected cash per payment mode
 	from pos_next.api.expenses import get_pos_expenses

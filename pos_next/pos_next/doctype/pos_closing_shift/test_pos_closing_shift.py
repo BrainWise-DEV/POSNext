@@ -463,3 +463,28 @@ class TestClosingShiftExpenseAggregation(FrappeTestCase):
 		self.assertEqual(len(closing["pos_expenses"]), 2)
 		self.assertEqual(sum(flt(r["amount"]) for r in closing["pos_expenses"]), 35)
 		self.assertEqual(flt(self._cash_row(closing)["expected_amount"]), self.OPENING_AMOUNT - 35)
+
+	def test_payment_entries_counted_in_both_expected_and_collected(self):
+		"""PN-146: Payment Entries linked to the shift must be reflected in both expected_amount and collected_amount."""
+		from unittest.mock import patch
+
+		shift = self._make_opening_shift()
+		fake_pe = frappe._dict(
+			{
+				"name": "ACC-PAY-2026-00001",
+				"mode_of_payment": self.MODE_OF_PAYMENT,
+				"paid_amount": 20,
+				"base_paid_amount": 20,
+				"posting_date": "2026-09-08",
+				"party": "Test Customer",
+			}
+		)
+
+		with patch(
+			"pos_next.pos_next.doctype.pos_closing_shift.pos_closing_shift.get_payments_entries",
+			return_value=[fake_pe],
+		):
+			closing = self._closing_from(shift)
+
+		self.assertEqual(flt(closing["collected_amount"]), 20)
+		self.assertEqual(flt(self._cash_row(closing)["expected_amount"]), self.OPENING_AMOUNT + 20)
