@@ -81,6 +81,7 @@ class TestPOSItemPricingDB(FrappeTestCase):
 				"item_group_name": self.item_group,
 				"parent_item_group": "All Item Groups",
 				"is_group": 0,
+				"custom_is_publish": 0,
 			}
 		).insert(ignore_permissions=True)
 
@@ -92,6 +93,7 @@ class TestPOSItemPricingDB(FrappeTestCase):
 				"currency": self.currency,
 				"selling": 1,
 				"enabled": 1,
+				"custom_magento_selling": 0,
 			}
 		).insert(ignore_permissions=True)
 
@@ -103,6 +105,7 @@ class TestPOSItemPricingDB(FrappeTestCase):
 				"currency": self.currency,
 				"selling": 1,
 				"enabled": 1,
+				"custom_magento_selling": 0,
 			}
 		).insert(ignore_permissions=True)
 
@@ -154,6 +157,7 @@ class TestPOSItemPricingDB(FrappeTestCase):
 				"customer_name": self.customer,
 				"customer_group": customer_group,
 				"territory": territory,
+				"custom_is_publish": 0,
 			}
 		).insert(ignore_permissions=True)
 
@@ -162,6 +166,7 @@ class TestPOSItemPricingDB(FrappeTestCase):
 			{
 				"doctype": "Item Attribute",
 				"attribute_name": self.item_attribute,
+				"custom_publish_to_magento": 0,
 				"item_attribute_values": [
 					{"attribute_value": "Small", "abbr": "S"},
 					{"attribute_value": "Medium", "abbr": "M"},
@@ -192,6 +197,7 @@ class TestPOSItemPricingDB(FrappeTestCase):
 			"is_sales_item": 1,
 			"has_variants": has_variants,
 			"has_batch_no": has_batch_no,
+			"custom_is_publish": 0,
 		}
 		if has_variants:
 			doc_dict["attributes"] = [{"attribute": self.item_attribute}]
@@ -235,6 +241,7 @@ class TestPOSItemPricingDB(FrappeTestCase):
 				"valid_upto": valid_upto,
 				"customer": customer,
 				"batch_no": batch_no,
+				"custom_publish_to_magento": 0,
 			}
 		)
 		doc.insert(ignore_permissions=True)
