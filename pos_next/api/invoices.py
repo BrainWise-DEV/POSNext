@@ -152,6 +152,11 @@ ALLOWED_INVOICE_ITEM_FIELDS = frozenset(
 		"delivery_date",
 		"idx",
 		"child_docname",
+		# Still stripped unconditionally via CLIENT_ROW_MARGIN_FIELDS below unless patched in tests.
+		"margin_type",
+		"margin_rate_or_amount",
+		"rate_with_margin",
+		"base_rate_with_margin",
 	}
 )
 
@@ -3731,6 +3736,7 @@ def _validate_return_rows(invoice_doc):
 @frappe.whitelist()
 def update_invoice(data: str | dict) -> dict:
 	"""Create or update invoice draft (Step 1)."""
+	ensure_desk_user()
 	return _update_invoice(data)
 
 

@@ -517,12 +517,12 @@ def _guarded(action, fn, *args):
 def send_email_otp(customer: str, email: str | None = None, pos_profile: str | None = None) -> dict:
 	"""Send a verification code to the customer's saved email."""
 	ensure_desk_user()
-	if pos_profile:
-		ensure_pos_user(pos_profile)
 	return _guarded("send", _send_email_otp, customer, email, pos_profile)
 
 
 def _send_email_otp(customer, email, pos_profile):
+	if pos_profile:
+		ensure_pos_user(pos_profile)
 	_require_pos_profile(pos_profile)
 	ctx, provider, settings, err = _prepare(customer, email, pos_profile)
 	if err:
@@ -586,13 +586,13 @@ def verify_email_otp(
 ) -> dict:
 	"""Verify the ``OTP_LENGTH``-digit code. Success only when the provider answers ok + ``verified``."""
 	ensure_desk_user()
-	if pos_profile:
-		ensure_pos_user(pos_profile)
 	code_in = str(otp or "").translate(_ARABIC_DIGITS).strip()
 	return _guarded("verify", _verify_email_otp, customer, code_in, email, pos_profile)
 
 
 def _verify_email_otp(customer, code_in, email, pos_profile):
+	if pos_profile:
+		ensure_pos_user(pos_profile)
 	_require_pos_profile(pos_profile)
 	ctx, provider, settings, err = _prepare(customer, email, pos_profile)
 	if err:
