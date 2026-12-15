@@ -137,7 +137,9 @@ def get_data(filters):
 
 def get_conditions(filters):
 	"""Build WHERE conditions"""
-	conditions = []
+	# Draft-stage rows ("<checkout key>:d<n>", see update_invoice) are bookkeeping for a cart's
+	# draft, not synced invoices. Real keys (pos_online_<uuid>, pos_offline_<uuid>) never contain ":d".
+	conditions = ["ois.offline_id NOT LIKE '%%:d%%'"]
 
 	if filters.get("from_date"):
 		conditions.append("ois.synced_at >= %(from_date)s")

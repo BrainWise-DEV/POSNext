@@ -30,7 +30,8 @@ from frappe.query_builder import DocType
 from frappe.query_builder.functions import Coalesce
 from frappe.utils import get_system_timezone
 
-from pos_next.api.constants import DEFAULT_POS_SETTINGS, POS_SETTINGS_FIELDS
+from pos_next.api.constants import DEFAULT_POS_SETTINGS, POS_SETTINGS_FIELDS, merge_pos_settings
+from pos_next.api.security import ensure_desk_user
 
 
 @frappe.whitelist()
@@ -57,6 +58,7 @@ def get_initial_data():
 	Raises:
 		AuthenticationError: If user is not logged in (Guest)
 	"""
+	ensure_desk_user()
 	if frappe.session.user == "Guest":
 		frappe.throw(_("Authentication required"), frappe.AuthenticationError)
 
@@ -102,6 +104,12 @@ def get_initial_data():
 		"auto_print": pos_profile.get("print_receipt_on_order_complete", 0),
 		"country": pos_profile.get("country"),
 		"ignore_pricing_rule": pos_profile.ignore_pricing_rule or 0,
+		"posa_allow_pos_expense": pos_profile.get("posa_allow_pos_expense") or 0,
+		"posa_maximum_expense_amount": pos_profile.get("posa_maximum_expense_amount") or 0,
+		# POS Profile "Allow F&F" (custom field owned by posnext_promotions). Missing
+		# (field not installed) or blank counts as allowed; only an explicit 0 turns
+		# Friends & Family off for the profile.
+		"allow_friends_family": _allow_friends_family(pos_profile),
 	}
 
 	result["pos_settings"] = _get_pos_settings(pos_profile)
@@ -117,8 +125,12 @@ def get_initial_data():
 # =============================================================================
 
 
-def _get_authorization_policy(pos_profile_name):
+def _allow_friends_family(pos_profile) -> int:
+	value = pos_profile.get("allow_friends_family")
+	return 1 if value is None or value == "" else (1 if int(value or 0) else 0)
 
+
+def _get_authorization_policy(pos_profile_name):
 	try:
 		from pos_next.api.authorization import get_authorization_policy
 
@@ -232,15 +244,13 @@ def _get_pos_settings(pos_profile_doc):
 		dict: POS Settings with derived values
 	"""
 	try:
-		settings = (
-			frappe.db.get_value(
-				"POS Settings",
-				{"pos_profile": pos_profile_doc.name, "enabled": 1},
-				POS_SETTINGS_FIELDS,
-				as_dict=True,
-			)
-			or DEFAULT_POS_SETTINGS.copy()
+		row = frappe.db.get_value(
+			"POS Settings",
+			{"pos_profile": pos_profile_doc.name, "enabled": 1},
+			POS_SETTINGS_FIELDS,
+			as_dict=True,
 		)
+		settings = merge_pos_settings(row)
 
 		# Derive from POS Profile (single source of truth)
 		settings["allow_write_off_change"] = (
@@ -248,13 +258,9 @@ def _get_pos_settings(pos_profile_doc):
 		)
 		settings["disable_rounded_total"] = pos_profile_doc.disable_rounded_total or 0
 
-		from pos_next.api.pos_profile import _is_magento_loyalty_available
+		from pos_next.integrations.registry import extend_bootstrap_settings
 
-		settings["magento_loyalty_available"] = _is_magento_loyalty_available(pos_profile_doc.name)
-
-		from pos_next.services.miraaya_loyalty import is_miraaya_loyalty_available
-
-		settings["miraaya_installed"] = is_miraaya_loyalty_available()
+		extend_bootstrap_settings(settings, pos_profile_doc.name)
 
 		return settings
 	except Exception:

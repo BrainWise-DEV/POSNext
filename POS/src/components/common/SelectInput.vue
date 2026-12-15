@@ -119,7 +119,9 @@
 								</span>
 								<div v-if="option.subtitle" class="flex flex-col min-w-0">
 									<span class="text-sm font-medium">{{ option.label }}</span>
-									<span class="text-xs text-gray-500">{{ option.subtitle }}</span>
+									<span class="text-xs text-gray-500">{{
+										option.subtitle
+									}}</span>
 								</div>
 								<span v-else class="min-w-0 truncate">{{ option.label }}</span>
 							</div>
@@ -179,6 +181,10 @@ const props = defineProps({
 	multiple: {
 		type: Boolean,
 		default: false,
+	},
+	minDropdownWidth: {
+		type: Number,
+		default: 0,
 	},
 });
 
@@ -245,10 +251,12 @@ const dropdownStyle = computed(() => ({
 function updateDropdownPosition() {
 	if (triggerRef.value) {
 		const rect = triggerRef.value.getBoundingClientRect();
+		const minWidth = Math.max(rect.width, props.minDropdownWidth || 0);
+		const maxLeft = Math.max(8, window.innerWidth - minWidth - 8);
 		dropdownPosition.value = {
 			top: rect.bottom + 4, // 4px gap below the trigger
-			left: rect.left,
-			width: rect.width,
+			left: Math.min(rect.left, maxLeft),
+			width: minWidth,
 		};
 	}
 }

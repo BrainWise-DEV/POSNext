@@ -219,7 +219,7 @@
 								<!-- Invoice Info (Start Side) -->
 								<div class="flex-1 min-w-0">
 									<div class="flex items-center gap-2 flex-wrap">
-										<h4 class="text-sm font-bold text-gray-900">
+										<h4 class="text-sm font-bold text-gray-900" dir="ltr">
 											{{ invoice.name }}
 										</h4>
 										<span
@@ -232,9 +232,12 @@
 										</span>
 									</div>
 									<p class="text-xs text-gray-600 mt-1 text-start">
-										{{ invoice.customer_name }}
+										<span dir="auto">{{ invoice.customer_name }}</span>
 										<span v-if="invoice.contact_mobile" class="text-gray-400">
-											• {{ invoice.contact_mobile }}</span
+											•
+											<span dir="ltr">{{
+												invoice.contact_mobile
+											}}</span></span
 										>
 									</p>
 									<p class="text-xs text-gray-500 text-start">
@@ -300,14 +303,21 @@
 								>
 									<FeatherIcon name="file-text" class="w-8 h-8 text-gray-400" />
 								</div>
+								<!-- Before any search: nothing recent to return, point to search -->
 								<p class="text-sm font-medium text-gray-900 mb-1 text-center">
-									{{ __("No invoices found") }}
+									{{
+										invoiceListFilter.trim()
+											? __("No invoices found")
+											: __("No recent invoices to return")
+									}}
 								</p>
 								<p class="text-xs text-gray-500 text-center">
 									{{
-										__(
-											"Try a different search term or check the invoice number"
-										)
+										invoiceListFilter.trim()
+											? __(
+													"Try a different search term or check the invoice number"
+											  )
+											: __("Type an invoice number to search all invoices")
 									}}
 								</p>
 							</template>
@@ -1180,6 +1190,7 @@
 
 <script setup>
 import { useAuthorization } from "@/composables/useAuthorization";
+import { isAuthorizationError } from "@/utils/authorizationError";
 import { useOfflineStatus } from "@/composables/useOfflineStatus";
 import { useToast } from "@/composables/useToast";
 import { getPaymentIcon } from "@/utils/payment";
@@ -1191,6 +1202,7 @@ import {
 } from "@/utils/currency";
 import { getInvoiceStatusColor } from "@/utils/invoice";
 import { Button, Dialog, FeatherIcon, createResource } from "frappe-ui";
+import { createSubmitRequestTracker, existingSaleMismatch } from "@/utils/submitRequestId";
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 
 const { showSuccess, showError, showWarning } = useToast();
@@ -1198,6 +1210,9 @@ const { isOffline } = useOfflineStatus();
 const { requireAuthorization } = useAuthorization();
 const authorizationToken = ref(null);
 const awaitingAuthorization = ref(false);
+// One key per return in progress: pressing "Create return" again (a double press, or a retry after
+// no answer) is answered with the return already made, never a second one.
+const returnRequests = createSubmitRequestTracker();
 
 // ============================================
 // Constants (hoisted for performance)
@@ -1332,7 +1347,19 @@ const loadPaymentMethodsResource = createResource({
 			// to validate and remap any foreign modes from cross-branch
 			// returns. See initializePaymentsFromInvoice() JSDoc for details.
 			if (originalInvoice.value) {
-				initializePaymentsFromInvoice();
+				if (refundPayments.value.length > 0) {
+					const defaultMode = paymentMethods.value[0]?.mode_of_payment || "";
+					const currentModes = new Set(
+						paymentMethods.value.map((m) => m.mode_of_payment)
+					);
+					refundPayments.value.forEach((payment) => {
+						if (!currentModes.has(payment.mode_of_payment)) {
+							payment.mode_of_payment = defaultMode;
+						}
+					});
+				} else {
+					initializePaymentsFromInvoice();
+				}
 			}
 		}
 	},
@@ -1480,23 +1507,28 @@ const createReturnResource = createResource({
 			})),
 			// Flag to indicate return amount should be added to customer credit balance
 			add_to_customer_balance: addToCustomerCredit.value,
-			// Payment amounts are negative for refunds
+			// A refund is sent as the positive amount handed back; the invoice controller stores it with the return's sign
 			// If addToCustomerCredit is true, send empty payments array so outstanding stays negative
 			// This negative outstanding becomes customer credit balance
 			payments: addToCustomerCredit.value
 				? []
 				: refundPayments.value.map((payment) => ({
 						mode_of_payment: payment.mode_of_payment,
-						amount: -Math.abs(payment.amount),
+						amount: Math.abs(payment.amount),
 				  })),
 			remarks: returnReason.value || __("Return against {0}", [originalInvoice.value?.name]),
 			authorization_token: authorizationToken.value,
 		};
 
+		// The key identifies the return itself. The authorization grant is new on every attempt and
+		// is not part of it.
+		const { authorization_token: _grant, ...returnPayload } = invoiceData;
+		const requestId = returnRequests.idFor(returnPayload);
+
 		// Return in the correct format: invoice as JSON string
 		return {
 			invoice: JSON.stringify(invoiceData),
-			data: JSON.stringify({}),
+			data: JSON.stringify({ client_request_id: requestId }),
 		};
 	},
 	auto: false,
@@ -1508,8 +1540,20 @@ const createReturnResource = createResource({
 		return data;
 	},
 	onSuccess(data) {
-		submitError.value = "";
 		isSubmitting.value = false;
+		// An edited return that meets the earlier one made under the same key: do not report this
+		// one as done when the other is a different return.
+		if (existingSaleMismatch(data, returnTotal.value, returnRequests.edited())) {
+			const message = __(
+				"Return {0} was already created from an earlier attempt, with a different total. Check Invoice History before creating another return.",
+				[data.name]
+			);
+			submitError.value = message;
+			openErrorDialog(message);
+			return;
+		}
+		submitError.value = "";
+		returnRequests.reset();
 		emit("return-created", data);
 
 		// Reload the invoice list to remove fully returned invoices
@@ -1737,12 +1781,17 @@ watch(normalizedSearchTerm, (searchTerm) => {
 
 // Auto-populate payment amount when return total changes (single payment only)
 watch(returnTotal, (newTotal) => {
-	if (!returnModal.visible || !showDialog.value || isOriginalCreditSale.value) return;
-	if (refundPayments.value.length !== 1 || newTotal <= 0) return;
+	if (!returnModal.visible || isOriginalCreditSale.value || addToCustomerCredit.value) return;
+	if (refundPayments.value.length !== 1) return;
+
+	if (newTotal <= 0) {
+		refundPayments.value[0].amount = 0;
+		return;
+	}
 
 	refundPayments.value[0].amount = isPartiallyPaid.value
 		? roundCurrency(maxRefundableAmount.value)
-		: newTotal;
+		: roundCurrency(newTotal);
 });
 
 // Methods
@@ -1837,8 +1886,14 @@ function initializePaymentsFromInvoice() {
 
 	const defaultMode = paymentMethods.value[0]?.mode_of_payment || "";
 
-	const invoicePayments = originalInvoice.value?.payments;
-	if (invoicePayments?.length) {
+	const invoicePayments = (originalInvoice.value?.payments || []).filter(
+		(payment) => Math.abs(Number(payment.amount) || 0) > 0
+	);
+	const targetRefundAmount = isPartiallyPaid.value
+		? roundCurrency(maxRefundableAmount.value)
+		: roundCurrency(returnTotal.value);
+
+	if (invoicePayments.length) {
 		// Only remap when paymentMethods are loaded. When null (not yet loaded),
 		// the backend has already remapped via _remap_foreign_payment_modes,
 		// so the modes are safe to use as-is.
@@ -1851,13 +1906,18 @@ function initializePaymentsFromInvoice() {
 				currentModes && !currentModes.has(payment.mode_of_payment)
 					? defaultMode
 					: payment.mode_of_payment,
-			amount: isPartiallyPaid.value ? 0 : Math.abs(payment.amount),
+			amount:
+				invoicePayments.length === 1
+					? targetRefundAmount
+					: isPartiallyPaid.value
+						? 0
+						: roundCurrency(Math.abs(payment.amount)),
 		}));
 	} else {
 		refundPayments.value = [
 			{
 				mode_of_payment: defaultMode,
-				amount: 0,
+				amount: targetRefundAmount,
 			},
 		];
 	}
@@ -2003,7 +2063,9 @@ function decrementReturnQuantity(item) {
 }
 
 async function handleCreateReturn() {
-	if (!canCreateReturn.value || isSubmitting.value) return;
+	// awaitingAuthorization: a second press while the manager's approval is open would start a
+	// second approval and a second return
+	if (!canCreateReturn.value || isSubmitting.value || awaitingAuthorization.value) return;
 	if (!hasOpenShift.value) {
 		const message = __("Open a shift before creating a return invoice.");
 		submitError.value = message;
@@ -2047,16 +2109,38 @@ async function handleCreateReturn() {
 	isSubmitting.value = true;
 
 	try {
-		const result = await createReturnResource.submit();
-
-		// Check if result contains an error (HTTP 417 might return error in response body)
-		if (result && result.exc) {
-			throw result;
-		}
+		await submitReturnOnce();
 	} catch (error) {
-		console.error("Caught error in handleCreateReturn:", error);
+		let failure = error;
+
+		if (isAuthorizationError(failure) && !authorizationToken.value) {
+			try {
+				const retryGrant = await requireAuthorization(
+					action,
+					{
+						pos_profile: props.posProfile,
+						return_against: returnAgainst,
+						customer:
+							preparedReturnDoc.value?.customer || originalInvoice.value?.customer,
+						amount: returnTotal.value,
+					},
+					{ force: true }
+				);
+
+				if (!retryGrant) return;
+				if (retryGrant.grant_token) {
+					authorizationToken.value = retryGrant.grant_token;
+					await submitReturnOnce();
+					return;
+				}
+			} catch (retryError) {
+				failure = retryError;
+			}
+		}
+
+		console.error("Caught error in handleCreateReturn:", failure);
 		if (!submitError.value) {
-			const errorMsg = extractErrorMessage(error);
+			const errorMsg = extractErrorMessage(failure);
 			submitError.value = errorMsg;
 			openErrorDialog(errorMsg);
 		}
@@ -2066,7 +2150,17 @@ async function handleCreateReturn() {
 	}
 }
 
+async function submitReturnOnce() {
+	const result = await createReturnResource.submit();
+
+	if (result && result.exc) {
+		throw result;
+	}
+	return result;
+}
+
 function resetForm() {
+	returnRequests.reset(); // a new return, a new key
 	// Reset invoice and return document state
 	originalInvoice.value = null;
 	preparedReturnDoc.value = null;

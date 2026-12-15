@@ -7,46 +7,84 @@ from unittest.mock import Mock, patch
 import frappe
 
 from pos_next.api.customers import (
+	_build_customer_search_branches,
 	_get_customer_assignment_context,
-	_prepare_customer_for_magento_publish,
-	_set_customer_magento_email_fields,
 	create_customer,
 	get_customers,
 	get_default_loyalty_program_from_settings,
+	set_contact_primary_email,
+	set_contact_primary_mobile,
+	sync_primary_contact,
+	update_customer,
 )
 
 
 class TestCustomersAPI(unittest.TestCase):
 	@patch("pos_next.api.customers.frappe.logger")
-	@patch("pos_next.api.customers.frappe.get_all")
-	@patch("pos_next.api.customers.frappe.db")
-	def test_get_customers_applies_search_term_filters(self, mock_db, mock_get_all, mock_logger):
+	@patch("pos_next.api.customers.frappe.get_cached_doc", return_value=frappe._dict())
+	@patch("pos_next.api.customers.frappe.has_permission", return_value=True)
+	@patch("pos_next.api.customers.ensure_pos_user", return_value="cashier@example.com")
+	@patch("pos_next.api.customers.ensure_desk_user", return_value="cashier@example.com")
+	@patch("pos_next.api.customers.frappe.get_list")
+	@patch("pos_next.api.customers.frappe.db.rollback")
+	def test_get_customers_applies_indexed_prefix_search_branches(
+		self,
+		mock_db,
+		mock_get_list,
+		_mock_desk,
+		_mock_pos_user,
+		_mock_perm,
+		_mock_profile,
+		mock_logger,
+	):
 		mock_logger.return_value = Mock()
-		mock_get_all.return_value = []
+		mock_get_list.side_effect = [
+			[{"name": "CUST-1", "customer_name": "John Doe"}],
+			[{"name": "CUST-1", "customer_name": "John Doe"}, {"name": "john-2", "customer_name": "Alpha"}],
+			[],
+			[],
+		]
 
-		get_customers(search_term="john", limit=10)
+		result = get_customers(search_term="john", pos_profile="Main POS", limit=10)
 
-		mock_get_all.assert_called_once()
-		kwargs = mock_get_all.call_args.kwargs
-		self.assertEqual(kwargs["filters"], {"disabled": 0})
-		self.assertEqual(
-			kwargs["or_filters"],
-			[
-				["Customer", "name", "like", "%john%"],
-				["Customer", "customer_name", "like", "%john%"],
-				["Customer", "mobile_no", "like", "%john%"],
-				["Customer", "email_id", "like", "%john%"],
-			],
-		)
+		self.assertEqual(mock_get_list.call_count, 4)
+		called_fields = []
+		for call_obj in mock_get_list.call_args_list:
+			kwargs = call_obj.kwargs
+			self.assertNotIn("or_filters", kwargs)
+			self.assertEqual(kwargs["limit_page_length"], 10)
+			self.assertEqual(kwargs["filters"]["disabled"], 0)
+			like_keys = [k for k in kwargs["filters"] if k != "disabled"]
+			self.assertEqual(len(like_keys), 1)
+			field = like_keys[0]
+			self.assertEqual(kwargs["filters"][field], ["like", "john%"])
+			self.assertEqual(kwargs["order_by"], f"{field} asc")
+			called_fields.append(field)
 
-	@patch("pos_next.api.customers.frappe.db.get_value")
-	def test_get_default_loyalty_program_from_settings_uses_explicit_pos_profile(self, mock_get_value):
-		mock_get_value.return_value = "LOYALTY-A"
+		self.assertEqual(called_fields, ["customer_name", "name", "email_id", "mobile_no"])
+		self.assertEqual([r["name"] for r in result], ["john-2", "CUST-1"])
+
+	def test_build_customer_search_branches_escapes_wildcards_and_expands_local_phones(self):
+		wild = _build_customer_search_branches("50%_off")
+		self.assertEqual(wild[0], ("customer_name", "50\\%\\_off%"))
+
+		email = _build_customer_search_branches("zainab@example.com")
+		self.assertEqual(email[0], ("email_id", "zainab@example.com%"))
+
+		phone = _build_customer_search_branches("٠٥٩٩٩٩٨٨٨٨", calling_code="966")
+		mobile_patterns = [pattern for field, pattern in phone if field == "mobile_no"]
+		self.assertIn("0599998888%", mobile_patterns)
+		self.assertIn("+966599998888%", mobile_patterns)
+		self.assertIn("+966-599998888%", mobile_patterns)
+
+	@patch("pos_next.api.customers.frappe.db.rollback")
+	def test_get_default_loyalty_program_from_settings_uses_explicit_pos_profile(self, mock_db):
+		mock_db.get_value.return_value = "LOYALTY-A"
 
 		result = get_default_loyalty_program_from_settings(pos_profile="POS-A")
 
 		self.assertEqual(result, "LOYALTY-A")
-		mock_get_value.assert_called_once_with(
+		mock_db.get_value.assert_called_once_with(
 			"POS Settings",
 			{"enabled": 1, "pos_profile": "POS-A"},
 			"default_loyalty_program",
@@ -87,210 +125,16 @@ class TestCustomersAPI(unittest.TestCase):
 		"pos_next.api.customers.frappe.flags",
 		new=Mock(pos_next_customer_company=None, pos_next_customer_pos_profile=None),
 	)
+	@patch("pos_next.api.customers.resolve_existing_customer", return_value=None)
 	@patch("pos_next.api.customers.frappe.get_doc")
 	@patch("pos_next.api.customers.get_default_loyalty_program_from_settings")
 	@patch("pos_next.api.customers.frappe.has_permission")
-	@patch("pos_next.api.customers.is_miraaya_loyalty_available", return_value=True)
-	def test_create_customer_requires_magento_names_when_miraaya_installed(
-		self,
-		_mock_miraaya,
-		mock_has_permission,
-		mock_get_loyalty,
-		mock_get_doc,
-	):
-		mock_has_permission.return_value = True
-		mock_get_loyalty.return_value = "LOYALTY-A"
-
-		with self.assertRaises(frappe.ValidationError):
-			create_customer(
-				customer_name="John Doe",
-				custom_first_name="",
-				custom_last_name="Doe",
-				customer_group="Individual",
-				territory="All Territories",
-				pos_profile="POS-A",
-			)
-
-	@patch("pos_next.api.customers.register_customer_pos")
-	@patch("pos_next.api.customers._prepare_customer_for_magento_publish")
-	@patch("pos_next.api.customers.frappe.db.set_value")
-	@patch("pos_next.api.customers.frappe.get_doc")
-	@patch("pos_next.api.customers.get_default_loyalty_program_from_settings")
-	@patch("pos_next.api.customers.frappe.has_permission")
-	@patch("pos_next.api.customers.is_miraaya_loyalty_available", return_value=True)
-	def test_create_customer_registers_in_magento_when_miraaya_installed(
-		self,
-		_mock_miraaya,
-		mock_has_permission,
-		mock_get_loyalty,
-		mock_get_doc,
-		mock_set_value,
-		mock_prepare_magento,
-		mock_register,
-	):
-		mock_has_permission.return_value = True
-		mock_get_loyalty.return_value = "LOYALTY-A"
-		mock_register.return_value = {"customer_id": 12345, "email": "john@example.com"}
-
-		customer_doc = Mock()
-		customer_doc.name = "CUST-0001"
-		customer_doc.as_dict.return_value = {"name": "CUST-0001"}
-		customer_doc.reload = Mock()
-		mock_get_doc.return_value = customer_doc
-
-		with patch("pos_next.api.customers.frappe.get_meta") as mock_get_meta:
-			meta = Mock()
-			meta.has_field.return_value = True
-			mock_get_meta.return_value = meta
-
-			create_customer(
-				customer_name="John Doe",
-				custom_first_name="John",
-				custom_last_name="Doe",
-				email_id="john@example.com",
-				customer_group="Individual",
-				territory="All Territories",
-				pos_profile="POS-A",
-			)
-
-		customer_doc.update.assert_called_once()
-		customer_doc.insert.assert_called_once_with()
-		mock_register.assert_called_once()
-		mock_set_value.assert_called_once_with(
-			"Customer",
-			"CUST-0001",
-			{"custom_is_publish": 1, "custom_customer_id": 12345},
-			update_modified=False,
-		)
-		customer_doc.save.assert_not_called()
-
-	@patch("pos_next.api.customers.register_customer_pos")
-	@patch("pos_next.api.customers._prepare_customer_for_magento_publish")
-	@patch("pos_next.api.customers.frappe.db.set_value")
-	@patch("pos_next.api.customers.frappe.get_doc")
-	@patch("pos_next.api.customers.get_default_loyalty_program_from_settings")
-	@patch("pos_next.api.customers.frappe.has_permission")
-	@patch("pos_next.api.customers.is_miraaya_loyalty_available", return_value=True)
-	def test_create_customer_allows_missing_email_for_magento(
-		self,
-		_mock_miraaya,
-		mock_has_permission,
-		mock_get_loyalty,
-		mock_get_doc,
-		mock_set_value,
-		mock_prepare_magento,
-		mock_register,
-	):
-		mock_has_permission.return_value = True
-		mock_get_loyalty.return_value = "LOYALTY-A"
-		mock_register.return_value = {
-			"customer_id": 999,
-			"email": "201099988877@pos.customer",
-		}
-
-		customer_doc = Mock()
-		customer_doc.name = "CUST-0001"
-		customer_doc.as_dict.return_value = {"name": "CUST-0001"}
-		customer_doc.reload = Mock()
-		mock_get_doc.return_value = customer_doc
-
-		with patch("pos_next.api.customers.frappe.get_meta") as mock_get_meta:
-			meta = Mock()
-			meta.has_field.return_value = True
-			mock_get_meta.return_value = meta
-
-			create_customer(
-				customer_name="John Doe",
-				custom_first_name="John",
-				custom_last_name="Doe",
-				mobile_no="+20-1099988877",
-				customer_group="Individual",
-				territory="All Territories",
-				pos_profile="POS-A",
-			)
-
-		mock_register.assert_called_once()
-		self.assertEqual(mock_register.call_args.kwargs["email"], None)
-		mock_set_value.assert_called_once_with(
-			"Customer",
-			"CUST-0001",
-			{"custom_is_publish": 1, "custom_customer_id": 999},
-			update_modified=False,
-		)
-		mock_prepare_magento.assert_called_once_with(
-			customer_doc,
-			email_id="201099988877@pos.customer",
-			mobile_no="+20-1099988877",
-			first_name="John",
-			last_name="Doe",
-		)
-		customer_doc.save.assert_not_called()
-
-	@patch("pos_next.api.customers.frappe.get_meta")
-	@patch("pos_next.api.customers.frappe.db.set_value")
-	def test_set_customer_magento_email_fields_writes_known_fields(
-		self,
-		mock_set_value,
-		mock_get_meta,
-	):
-		meta = Mock()
-		meta.has_field.side_effect = lambda fieldname: fieldname in ("custom_email", "email_id")
-		mock_get_meta.return_value = meta
-
-		_set_customer_magento_email_fields("CUST-0001", "john@example.com")
-
-		mock_set_value.assert_any_call(
-			"Customer", "CUST-0001", "custom_email", "john@example.com", update_modified=False
-		)
-		mock_set_value.assert_any_call(
-			"Customer", "CUST-0001", "email_id", "john@example.com", update_modified=False
-		)
-
-	@patch("pos_next.api.customers.frappe.get_doc")
-	@patch("pos_next.api.customers.frappe.db.get_value", return_value="CONTACT-1")
-	@patch("pos_next.api.customers._set_customer_magento_email_fields")
-	def test_prepare_customer_for_magento_publish_updates_existing_contact(
-		self,
-		mock_set_email_fields,
-		_mock_get_value,
-		mock_get_doc,
-	):
-		contact = Mock()
-		contact.email_ids = []
-		contact.first_name = ""
-		contact.last_name = ""
-		mock_get_doc.return_value = contact
-
-		customer = Mock()
-		customer.name = "CUST-0001"
-		customer.reload = Mock()
-
-		_prepare_customer_for_magento_publish(
-			customer,
-			email_id="john@example.com",
-			first_name="John",
-			last_name="Doe",
-		)
-
-		contact.add_email.assert_called_once_with("john@example.com", is_primary=1)
-		contact.save.assert_called_once_with(ignore_permissions=True)
-		mock_set_email_fields.assert_called_once_with("CUST-0001", "john@example.com")
-		customer.reload.assert_called_once_with()
-
-	@patch(
-		"pos_next.api.customers.frappe.flags",
-		new=Mock(pos_next_customer_company=None, pos_next_customer_pos_profile=None),
-	)
-	@patch("pos_next.api.customers.frappe.get_doc")
-	@patch("pos_next.api.customers.get_default_loyalty_program_from_settings")
-	@patch("pos_next.api.customers.frappe.has_permission")
-	@patch("pos_next.api.customers.is_miraaya_loyalty_available", return_value=False)
 	def test_create_customer_uses_pos_profile_for_loyalty_assignment(
 		self,
-		_mock_miraaya,
 		mock_has_permission,
 		mock_get_loyalty,
 		mock_get_doc,
+		_mock_resolve,
 	):
 		mock_has_permission.return_value = True
 		mock_get_loyalty.return_value = "LOYALTY-A"
@@ -309,3 +153,397 @@ class TestCustomersAPI(unittest.TestCase):
 		mock_get_loyalty.assert_called_once_with(company=None, pos_profile="POS-A")
 		customer_doc.insert.assert_called_once_with()
 		self.assertEqual(result["loyalty_program"], "LOYALTY-A")
+
+	@patch(
+		"pos_next.api.customers.frappe.flags",
+		new=Mock(pos_next_customer_company=None, pos_next_customer_pos_profile=None),
+	)
+	@patch("pos_next.api.customers.resolve_existing_customer")
+	@patch("pos_next.api.customers.frappe.get_doc")
+	@patch("pos_next.api.customers.get_default_loyalty_program_from_settings")
+	@patch("pos_next.api.customers.validate_customer_create")
+	@patch("pos_next.api.customers.frappe.has_permission")
+	def test_create_customer_returns_existing_without_insert(
+		self,
+		mock_has_permission,
+		_mock_validate,
+		mock_get_loyalty,
+		mock_get_doc,
+		mock_resolve,
+	):
+		mock_has_permission.return_value = True
+		existing = {
+			"name": "CUST-2026-68541",
+			"customer_name": "ZZ Test POSSync1",
+			"mobile_no": "+964-7754539344",
+			"email_id": "pos.9647754539344@pos.miraaya",
+		}
+		mock_resolve.return_value = {
+			"message": "A customer with this email already exists.",
+			"existing_customer": existing,
+		}
+
+		result = create_customer(
+			customer_name="ZZ Test Dup Email Warn",
+			email_id="pos.9647754539344@pos.miraaya",
+			mobile_no="+964-7011998877",
+			customer_group="Individual",
+			territory="All Territories",
+		)
+
+		self.assertTrue(result["already_exists"])
+		self.assertEqual(result["message"], "A customer with this email already exists.")
+		self.assertEqual(result["existing_customer"]["name"], "CUST-2026-68541")
+		mock_get_loyalty.assert_not_called()
+		mock_get_doc.assert_not_called()
+
+	@patch(
+		"pos_next.api.customers.frappe.flags",
+		new=Mock(pos_next_customer_company=None, pos_next_customer_pos_profile=None),
+	)
+	@patch("pos_next.api.customers.resolve_existing_customer")
+	@patch("pos_next.api.customers.frappe.db.rollback")
+	@patch("pos_next.api.customers.after_customer_insert")
+	@patch("pos_next.api.customers.prepare_customer_doc", return_value=True)
+	@patch("pos_next.api.customers.frappe.get_doc")
+	@patch("pos_next.api.customers.get_default_loyalty_program_from_settings")
+	@patch("pos_next.api.customers.validate_customer_create")
+	@patch("pos_next.api.customers.frappe.has_permission")
+	def test_create_customer_rolls_back_when_existing_found_after_insert(
+		self,
+		mock_has_permission,
+		_mock_validate,
+		mock_get_loyalty,
+		mock_get_doc,
+		_mock_prepare,
+		mock_after_insert,
+		mock_rollback,
+		mock_resolve,
+	):
+		from pos_next.integrations.registry import ExistingCustomerFound
+
+		mock_has_permission.return_value = True
+		mock_get_loyalty.return_value = None
+		mock_resolve.side_effect = [
+			None,
+			{
+				"message": "A customer with this phone already exists.",
+				"existing_customer": {
+					"name": "CUST-2026-68541",
+					"customer_name": "ZZ Test POSSync1",
+					"mobile_no": "+964-7754539344",
+				},
+			},
+		]
+		customer_doc = Mock()
+		mock_get_doc.return_value = customer_doc
+		mock_after_insert.side_effect = ExistingCustomerFound("A customer with this phone already exists.")
+
+		result = create_customer(
+			customer_name="Someone Else",
+			mobile_no="+964-7754539344",
+			customer_group="Individual",
+			territory="All Territories",
+		)
+
+		mock_rollback.assert_called_once_with()
+		self.assertTrue(result["already_exists"])
+		self.assertEqual(result["message"], "A customer with this phone already exists.")
+		self.assertEqual(result["existing_customer"]["name"], "CUST-2026-68541")
+
+	@patch(
+		"pos_next.api.customers.frappe.flags",
+		new=Mock(pos_next_customer_company=None, pos_next_customer_pos_profile=None),
+	)
+	@patch("pos_next.api.customers.resolve_existing_customer")
+	@patch("pos_next.api.customers.frappe.get_doc")
+	@patch("pos_next.api.customers.get_default_loyalty_program_from_settings")
+	@patch("pos_next.api.customers.validate_customer_create")
+	@patch("pos_next.api.customers.frappe.has_permission")
+	def test_create_customer_returns_existing_phone_without_insert(
+		self,
+		mock_has_permission,
+		_mock_validate,
+		mock_get_loyalty,
+		mock_get_doc,
+		mock_resolve,
+	):
+		mock_has_permission.return_value = True
+		existing = {
+			"name": "CUST-2026-68541",
+			"customer_name": "ZZ Test POSSync1",
+			"mobile_no": "+964-7754539344",
+			"email_id": "pos.9647754539344@pos.miraaya",
+		}
+		mock_resolve.return_value = {
+			"message": "A customer with this phone already exists.",
+			"existing_customer": existing,
+		}
+
+		result = create_customer(
+			customer_name="ZZ Test Dup Phone",
+			email_id="other@example.com",
+			mobile_no="+964-7754539344",
+			customer_group="Individual",
+			territory="All Territories",
+		)
+
+		self.assertTrue(result["already_exists"])
+		self.assertEqual(result["message"], "A customer with this phone already exists.")
+		self.assertEqual(result["existing_customer"]["name"], "CUST-2026-68541")
+		mock_get_loyalty.assert_not_called()
+		mock_get_doc.assert_not_called()
+
+	@patch(
+		"pos_next.api.customers.frappe.flags",
+		new=Mock(pos_next_customer_company=None, pos_next_customer_pos_profile=None),
+	)
+	@patch("pos_next.api.customers.resolve_existing_customer", return_value=None)
+	@patch("pos_next.api.customers.frappe.db.rollback")
+	@patch("pos_next.api.customers.after_customer_insert")
+	@patch("pos_next.api.customers.prepare_customer_doc", return_value=True)
+	@patch("pos_next.api.customers.frappe.get_doc")
+	@patch("pos_next.api.customers.get_default_loyalty_program_from_settings")
+	@patch("pos_next.api.customers.validate_customer_create")
+	@patch("pos_next.api.customers.frappe.has_permission")
+	def test_create_customer_rolls_back_duplicate_email_after_insert(
+		self,
+		mock_has_permission,
+		_mock_validate,
+		mock_get_loyalty,
+		mock_get_doc,
+		_mock_prepare,
+		mock_after_insert,
+		mock_rollback,
+		_mock_resolve,
+	):
+		from pos_next.integrations.registry import ExistingCustomerFound
+
+		mock_has_permission.return_value = True
+		mock_get_loyalty.return_value = None
+		existing = {
+			"name": "CUST-2026-68541",
+			"customer_name": "ZZ Test POSSync1",
+			"email_id": "pos.9647754539344@pos.miraaya",
+		}
+		customer_doc = Mock()
+		customer_doc.name = "CUST-NEW"
+		mock_get_doc.return_value = customer_doc
+		mock_after_insert.side_effect = ExistingCustomerFound(
+			"A customer with this email already exists.",
+			existing_customer=existing,
+		)
+
+		result = create_customer(
+			customer_name="Someone Else",
+			email_id="pos.9647754539344@pos.miraaya",
+			customer_group="Individual",
+			territory="All Territories",
+		)
+
+		mock_rollback.assert_called_once_with()
+		self.assertTrue(result["already_exists"])
+		self.assertEqual(result["message"], "A customer with this email already exists.")
+		self.assertEqual(result["existing_customer"]["name"], "CUST-2026-68541")
+		self.assertNotEqual(result.get("name"), "CUST-NEW")
+
+
+class _Row(dict):
+	def __getattr__(self, key):
+		try:
+			return self[key]
+		except KeyError as exc:
+			raise AttributeError(key) from exc
+
+	def __setattr__(self, key, value):
+		self[key] = value
+
+
+class _Contact:
+	def __init__(self, email="old@example.com", mobile="+964-7000000000"):
+		self.email_ids = [_Row(email_id=email, is_primary=1)]
+		self.phone_nos = [_Row(phone=mobile, is_primary_mobile_no=1)]
+		self.email_id = email
+		self.mobile_no = mobile
+		self.first_name = "Old"
+		self.last_name = "Name"
+		self.saved = False
+
+	def append(self, field, values):
+		row = _Row(**values)
+		getattr(self, field).append(row)
+		return row
+
+	def remove(self, row):
+		for field in ("email_ids", "phone_nos"):
+			rows = getattr(self, field)
+			if row in rows:
+				rows.remove(row)
+
+	def save(self, ignore_permissions=False):
+		self.saved = True
+
+
+class TestContactPrimaryHelpers(unittest.TestCase):
+	def test_set_contact_primary_email_replaces_existing_primary(self):
+		contact = _Contact(email="old@example.com")
+		changed = set_contact_primary_email(contact, "new@example.com")
+		self.assertTrue(changed)
+		self.assertEqual(len(contact.email_ids), 1)
+		self.assertEqual(contact.email_ids[0].email_id, "new@example.com")
+		self.assertEqual(contact.email_ids[0].is_primary, 1)
+
+	def test_set_contact_primary_mobile_replaces_existing_primary(self):
+		contact = _Contact(mobile="+964-7000000000")
+		changed = set_contact_primary_mobile(contact, "+964-7111111111")
+		self.assertTrue(changed)
+		self.assertEqual(len(contact.phone_nos), 1)
+		self.assertEqual(contact.phone_nos[0].phone, "+964-7111111111")
+		self.assertEqual(contact.phone_nos[0].is_primary_mobile_no, 1)
+
+
+class TestUpdateCustomer(unittest.TestCase):
+	def setUp(self):
+		# @frappe.whitelist() reads frappe.local.flags.in_test
+		from types import SimpleNamespace
+
+		import frappe
+
+		if not hasattr(frappe.local, "flags"):
+			frappe.local.flags = SimpleNamespace(in_test=True)
+		else:
+			frappe.local.flags.in_test = True
+
+	def _customer_doc(self):
+		doc = Mock()
+		doc.name = "CUST-2026-68545"
+		doc.customer_name = "ZZ Test"
+		doc.email_id = "old@example.com"
+		doc.mobile_no = "+964-7000000000"
+		doc.customer_primary_contact = "CONTACT-1"
+		doc.customer_group = "Individual"
+		doc.territory = "All Territories"
+		doc.custom_first_name = "ZZ"
+		doc.custom_last_name = "Test"
+		doc.custom_email = "old@example.com"
+		doc.custom_is_publish = 1
+		doc.get = lambda key, default=None: getattr(doc, key, default)
+		doc.has_permission.return_value = True
+		doc.as_dict.return_value = {
+			"name": doc.name,
+			"customer_name": "ZZ Test New",
+			"email_id": "new@example.com",
+		}
+		return doc
+
+	@patch("pos_next.api.customers.get_customer_sync_error", return_value=None)
+	@patch("pos_next.api.customers.after_customer_update")
+	@patch("pos_next.api.customers.sync_primary_contact")
+	@patch("pos_next.api.customers.validate_customer_create")
+	@patch("pos_next.api.customers.frappe.get_hooks", return_value=["magento.after_update"])
+	@patch("pos_next.api.customers.frappe.get_meta")
+	@patch("pos_next.api.customers.frappe.get_doc")
+	@patch("pos_next.api.customers.frappe.has_permission", return_value=True)
+	def test_update_customer_syncs_contact_then_saves(
+		self,
+		_perm,
+		mock_get_doc,
+		mock_get_meta,
+		_hooks,
+		mock_validate,
+		mock_sync,
+		mock_after,
+		_sync_error,
+	):
+		customer = self._customer_doc()
+		mock_get_doc.return_value = customer
+		mock_get_meta.return_value = Mock(has_field=lambda name: True)
+		flags = Mock(skip_magento_customer_sync=False)
+		with patch("pos_next.api.customers.frappe.flags", flags):
+			result = update_customer(
+				name="CUST-2026-68545",
+				customer_name="ZZ Test New",
+				email_id="new@example.com",
+				mobile_no="+964-7111111111",
+				custom_first_name="ZZ",
+				custom_last_name="Test New",
+			)
+
+		mock_sync.assert_called_once()
+		kwargs = mock_sync.call_args.kwargs
+		self.assertEqual(kwargs["email_id"], "new@example.com")
+		self.assertEqual(kwargs["mobile_no"], "+964-7111111111")
+		self.assertEqual(kwargs["first_name"], "ZZ")
+		self.assertEqual(kwargs["last_name"], "Test New")
+		customer.save.assert_called_once_with()
+		self.assertEqual(customer.email_id, "new@example.com")
+		self.assertEqual(customer.custom_email, "new@example.com")
+		self.assertEqual(customer.mobile_no, "+964-7111111111")
+		self.assertEqual(customer.custom_first_name, "ZZ")
+		self.assertEqual(customer.custom_last_name, "Test New")
+		self.assertTrue(flags.skip_magento_customer_sync is False)
+		mock_after.assert_called_once()
+		self.assertEqual(result["email_id"], "new@example.com")
+		customer.reload.assert_called_once_with()
+
+	@patch("pos_next.api.customers.frappe.get_doc")
+	def test_sync_primary_contact_updates_and_saves_contact(self, mock_get_doc):
+		customer = self._customer_doc()
+		contact = _Contact()
+		mock_get_doc.return_value = contact
+		changed = sync_primary_contact(
+			customer,
+			email_id="new@example.com",
+			mobile_no="+964-7111111111",
+			first_name="New",
+			last_name="Person",
+		)
+		self.assertTrue(changed)
+		self.assertTrue(contact.saved)
+		self.assertEqual(contact.email_ids[0].email_id, "new@example.com")
+		self.assertEqual(contact.phone_nos[0].phone, "+964-7111111111")
+		self.assertEqual(contact.first_name, "New")
+		self.assertEqual(contact.last_name, "Person")
+		self.assertEqual(contact.email_id, "new@example.com")
+		self.assertEqual(contact.mobile_no, "+964-7111111111")
+
+	@patch("pos_next.api.customers.get_customer_sync_error", return_value=None)
+	@patch("pos_next.api.customers.after_customer_update")
+	@patch("pos_next.api.customers.sync_primary_contact")
+	@patch("pos_next.api.customers.validate_customer_create")
+	@patch("pos_next.api.customers.frappe.get_hooks", return_value=["magento.after_update"])
+	@patch("pos_next.api.customers.frappe.get_meta")
+	@patch("pos_next.api.customers.frappe.get_doc")
+	@patch("pos_next.api.customers.frappe.has_permission", return_value=True)
+	def test_update_customer_raises_magento_rejection(
+		self,
+		_perm,
+		mock_get_doc,
+		mock_get_meta,
+		_hooks,
+		_validate,
+		mock_sync,
+		mock_after,
+		_sync_error,
+	):
+		from pos_next.integrations.registry import ExternalCustomerRejected
+
+		customer = self._customer_doc()
+		mock_get_doc.return_value = customer
+		mock_get_meta.return_value = Mock(has_field=lambda name: True)
+		mock_after.side_effect = ExternalCustomerRejected(
+			"A customer with the same email already exists in an associated website."
+		)
+		flags = Mock(skip_magento_customer_sync=False)
+		with patch("pos_next.api.customers.frappe.flags", flags):
+			with self.assertRaises(ExternalCustomerRejected) as ctx:
+				update_customer(
+					name="CUST-2026-68545",
+					email_id="taken@example.com",
+					custom_first_name="ZZ",
+					custom_last_name="Test",
+				)
+		self.assertIn("already exists", str(ctx.exception))
+		customer.save.assert_called_once_with()
+		# Flag must be restored even when Magento rejects the update.
+		self.assertFalse(flags.skip_magento_customer_sync)

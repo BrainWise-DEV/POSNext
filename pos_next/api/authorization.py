@@ -17,8 +17,10 @@ from frappe import _
 from frappe.rate_limiter import rate_limit
 from frappe.utils import flt
 
+from pos_next.api.security import ensure_desk_user, ensure_pos_user
 from pos_next.authorization import gate, grants, log, policy, registry
 from pos_next.authorization import pin as pin_store
+from pos_next.authorization.actions.pos_expense import ACTION_VOID_POS_EXPENSE, resolve_void_context
 
 
 def _parse_context(context) -> dict:
@@ -34,6 +36,9 @@ def _parse_context(context) -> dict:
 
 @frappe.whitelist()
 def get_authorization_policy(pos_profile: str | None = None) -> dict:
+	ensure_desk_user()
+	if pos_profile:
+		ensure_pos_user(pos_profile)
 	policy_map = {}
 	for action in registry.all_actions():
 		if gate.is_required(action.name, pos_profile):
@@ -44,6 +49,9 @@ def get_authorization_policy(pos_profile: str | None = None) -> dict:
 
 @frappe.whitelist()
 def get_authorizers(action: str, pos_profile: str | None = None, context=None) -> list[dict]:
+	ensure_desk_user()
+	if pos_profile:
+		ensure_pos_user(pos_profile)
 	action_def = registry.get(action)
 	if not action_def:
 		return []
@@ -75,6 +83,7 @@ def get_authorizers(action: str, pos_profile: str | None = None, context=None) -
 
 @frappe.whitelist()
 def get_authorization_readiness(action: str, pos_profile: str | None = None) -> dict:
+	ensure_desk_user()
 	frappe.only_for("System Manager")
 
 	rule = policy.resolve_rule(action, pos_profile)
@@ -91,14 +100,25 @@ def get_authorization_readiness(action: str, pos_profile: str | None = None) -> 
 	}
 
 
+RATE_LIMIT_PER_MINUTE = 20
+
+
 @frappe.whitelist()
-@rate_limit(limit=5, seconds=60)
+@rate_limit(key="approver", limit=RATE_LIMIT_PER_MINUTE, seconds=60, ip_based=True)
 def request_grant(action: str, approver: str, pin: str, context=None) -> dict:
+	ensure_desk_user()
+	approver = (approver or "").strip()
+	if not approver:
+		return {"authorized": False, "message": _("Select an approver")}
+
 	action_def = registry.get(action)
 	if not action_def:
 		return {"authorized": False, "message": _("Unknown authorization action")}
 
 	context = _parse_context(context)
+	if action == ACTION_VOID_POS_EXPENSE:
+		# Profile and amount are derived from the Journal Entry/shift, never the client.
+		context.update(resolve_void_context(context.get("journal_entry"), context))
 	pos_profile = context.get("pos_profile")
 
 	rule = policy.resolve_rule(action, pos_profile)
@@ -154,13 +174,14 @@ def request_grant(action: str, approver: str, pin: str, context=None) -> dict:
 	return {
 		"authorized": True,
 		"grant_token": token,
-		"expires_in": grants.GRANT_TTL,
+		"expires_in": grants.ttl_seconds(),
 		"approved_by": approver,
 	}
 
 
 @frappe.whitelist()
 def set_authorization_pin(user: str, new_pin: str, current_pin: str | None = None) -> dict:
+	ensure_desk_user()
 	user = user or frappe.session.user
 	pin_store.validate_format(new_pin)
 
@@ -168,7 +189,9 @@ def set_authorization_pin(user: str, new_pin: str, current_pin: str | None = Non
 		if pin_store.has_pin(user) and not pin_store.verify(user, current_pin):
 			return {"success": False, "message": _("Current PIN is incorrect")}
 	else:
-		frappe.has_permission("User", ptype="write", doc=user, throw=True)
+		# Setting someone else's PIN is an admin action, same as clearing one —
+		# generic User-write permission is far broader than the authority this grants.
+		frappe.only_for("System Manager")
 
 	pin_store.set_pin(user, new_pin)
 	log.record(action="set_authorization_pin", approver=user, result=log.RESULT_PIN_SET)
@@ -179,6 +202,7 @@ def set_authorization_pin(user: str, new_pin: str, current_pin: str | None = Non
 @frappe.whitelist()
 def clear_authorization_pin(user: str) -> dict:
 	"""Remove a user's PIN. System Manager only — this revokes their ability to approve."""
+	ensure_desk_user()
 	frappe.only_for("System Manager")
 
 	pin_store.clear_pin(user)
@@ -189,6 +213,7 @@ def clear_authorization_pin(user: str) -> dict:
 
 @frappe.whitelist()
 def has_authorization_pin(user: str | None = None) -> dict:
+	ensure_desk_user()
 	user = user or frappe.session.user
 	if user != frappe.session.user:
 		frappe.has_permission("User", ptype="read", doc=user, throw=True)

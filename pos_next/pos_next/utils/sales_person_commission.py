@@ -18,7 +18,7 @@ from collections import defaultdict
 import frappe
 from frappe import _
 from frappe.utils import cint, flt
-
+from frappe.utils.caching import request_cache
 
 FIELD_ITEM_COMMISSIONS = "custom_item_commissions"
 FIELD_ITEM_GROUP_COMMISSIONS = "custom_item_group_commissions"
@@ -118,12 +118,48 @@ def get_sales_person_commission_maps(sales_person: str) -> dict:
 		"item_map": get_item_commission_map(sales_person),
 		"item_group_map": get_item_group_commission_map(sales_person),
 		"brand_map": get_brand_commission_map(sales_person),
-		"commission_rate": flt(
-			frappe.db.get_value("Sales Person", sales_person, "commission_rate") or 0
-		)
+		"commission_rate": flt(frappe.db.get_value("Sales Person", sales_person, "commission_rate") or 0)
 		if sales_person
 		else 0.0,
 	}
+
+
+def validate_sales_person_commission_tables(doc, method=None) -> None:
+	"""Sales Person ``validate`` hook (hooks.py doc_events) for the commission tables.
+
+	Frappe does not run ``validate`` on child rows, so the checks live on the
+	parent: every rate must be within 0-100, and an Item / Item Group / Brand may
+	appear only once per table (a duplicate would make the applied rate depend on
+	row order).
+	"""
+	tables = (
+		("custom_item_commissions", "item", _("Item")),
+		("custom_item_group_commissions", "item_group", _("Item Group")),
+		("custom_brand_commissions", "brand", _("Brand")),
+	)
+	for fieldname, key, label in tables:
+		seen: dict[str, int] = {}
+		for row in doc.get(fieldname) or []:
+			value = row.get(key)
+			idx = row.get("idx")
+			rate = flt(row.get("commission_rate"))
+			if rate < 0 or rate > 100:
+				frappe.throw(
+					_("Row #{0}: Commission Rate for {1} {2} must be between 0 and 100").format(
+						idx, label, frappe.bold(value or "")
+					),
+					title=_("Invalid Commission Rate"),
+				)
+			if not value:
+				continue
+			if value in seen:
+				frappe.throw(
+					_("Row #{0}: Commission for {1} {2} is already defined in row #{3}").format(
+						idx, label, frappe.bold(value), seen[value]
+					),
+					title=_("Duplicate Commission"),
+				)
+			seen[value] = idx
 
 
 def resolve_commission_rate(
@@ -161,6 +197,28 @@ def resolve_commission_rate(
 	return flt(frappe.db.get_value("Sales Person", sales_person, "commission_rate") or 0)
 
 
+@request_cache
+def _load_item_master_dims(item_code: str) -> dict:
+	"""Read item_group, brand, grant_commission for one Item (once per request).
+
+	A submit resolves the same item dimensions many times (commission build,
+	rate lookup, validation, three saves). Without the request cache each lookup
+	was its own query: ~12 per cart line.
+	"""
+	row = frappe.db.get_value(
+		"Item",
+		item_code,
+		["item_group", "brand", "grant_commission"],
+		as_dict=True,
+	)
+	return {
+		"item_group": row.item_group if row else None,
+		"brand": row.brand if row else None,
+		# ERPNext Item default for grant_commission is 1
+		"grant_commission": cint(row.grant_commission) if row and row.grant_commission is not None else 1,
+	}
+
+
 def _get_item_master_dims(item_code: str | None, cache: dict | None = None) -> dict:
 	"""Load item_group, brand, grant_commission from Item master (never trust client)."""
 	if not item_code:
@@ -169,18 +227,7 @@ def _get_item_master_dims(item_code: str | None, cache: dict | None = None) -> d
 	if cache is not None and item_code in cache:
 		return cache[item_code]
 
-	row = frappe.db.get_value(
-		"Item",
-		item_code,
-		["item_group", "brand", "grant_commission"],
-		as_dict=True,
-	)
-	dims = {
-		"item_group": row.item_group if row else None,
-		"brand": row.brand if row else None,
-		# ERPNext Item default for grant_commission is 1
-		"grant_commission": cint(row.grant_commission) if row and row.grant_commission is not None else 1,
-	}
+	dims = _load_item_master_dims(item_code)
 	if cache is not None:
 		cache[item_code] = dims
 	return dims
@@ -242,7 +289,9 @@ def _line_net_amount(item) -> float:
 		if abs(flt(val)) > 0.0001 or _line_looks_zero_value(item):
 			return flt(val)
 
-	qty = flt(_item_get(item, "qty") if _item_get(item, "qty") is not None else _item_get(item, "quantity") or 0)
+	qty = flt(
+		_item_get(item, "qty") if _item_get(item, "qty") is not None else _item_get(item, "quantity") or 0
+	)
 	price_list_rate = flt(_item_get(item, "price_list_rate") or 0)
 	discount_amount = flt(_item_get(item, "discount_amount") or 0)
 	discount_percentage = flt(_item_get(item, "discount_percentage") or 0)
@@ -295,6 +344,55 @@ def _line_sales_person(item) -> str | None:
 	return sp or None
 
 
+def _set_line_sales_person(item, value) -> None:
+	if isinstance(item, dict):
+		item["sales_person"] = value
+	else:
+		item.sales_person = value
+
+
+def _row_sales_person(row) -> str | None:
+	sp = row.get("sales_person") if hasattr(row, "get") else getattr(row, "sales_person", None)
+	return sp or None
+
+
+def drop_missing_sales_persons(invoice_doc, invoice_level_team=None) -> list:
+	"""Remove Sales Persons that no longer exist from item rows and the invoice-level team.
+
+	Used where the server has to accept what was already recorded instead of
+	rejecting it (offline sync, returns). A Sales Person deleted since the sale
+	would fail Link validation and block the save, so it is dropped and logged.
+	Disabled Sales Persons are kept on purpose: they were valid when the sale was
+	made and must still earn (or, on a return, reverse) the commission.
+
+	Returns the filtered invoice-level team.
+	"""
+	items = _doc_get(invoice_doc, "items") or []
+	team = list(invoice_level_team or [])
+
+	names = {sp for sp in (_line_sales_person(item) for item in items) if sp}
+	names.update(sp for sp in (_row_sales_person(row) for row in team) if sp)
+	if not names:
+		return team
+
+	existing = set(frappe.get_all("Sales Person", filters={"name": ["in", sorted(names)]}, pluck="name"))
+	missing = names - existing
+	if not missing:
+		return team
+
+	for item in items:
+		if _line_sales_person(item) in missing:
+			_set_line_sales_person(item, None)
+
+	invoice_doc.flags.pos_dropped_sales_persons = sorted(missing)
+	frappe.log_error(
+		title="POS Next: dropped missing Sales Persons",
+		message="Invoice {}: Sales Person(s) {} no longer exist and were removed from the "
+		"sales team.".format(_doc_get(invoice_doc, "name") or "(new)", ", ".join(sorted(missing))),
+	)
+	return [row for row in team if _row_sales_person(row) not in missing]
+
+
 def _line_needs_sales_person_coverage(item) -> bool:
 	"""True when the line is economically billable and must have an effective SP.
 
@@ -316,25 +414,49 @@ def all_items_have_sales_person(items) -> bool:
 	return True
 
 
-def _has_any_commission_overrides(sales_person: str) -> bool:
-	maps = get_sales_person_commission_maps(sales_person)
-	return bool(maps["item_map"] or maps["item_group_map"] or maps["brand_map"])
+_COMMISSION_TABLES = (
+	(FIELD_ITEM_COMMISSIONS, "Sales Person Item Commission"),
+	(FIELD_ITEM_GROUP_COMMISSIONS, "Sales Person Item Group Commission"),
+	(FIELD_BRAND_COMMISSIONS, "Sales Person Brand Commission"),
+)
+
+
+def _any_commission_overrides(sales_persons) -> bool:
+	"""True when any of the Sales Persons has an Item / Item Group / Brand override row.
+
+	At most one ``limit=1`` query per commission table, for all Sales Persons
+	together (none when the custom fields are not installed).
+	"""
+	names = sorted({sp for sp in sales_persons or [] if sp})
+	if not names:
+		return False
+	sp_meta = frappe.get_meta("Sales Person")
+	for fieldname, doctype in _COMMISSION_TABLES:
+		if not sp_meta.has_field(fieldname):
+			continue
+		if frappe.get_all(
+			doctype,
+			filters={"parent": ["in", names], "parenttype": "Sales Person"},
+			pluck="name",
+			limit=1,
+		):
+			return True
+	return False
 
 
 def needs_item_level_contribution(invoice_doc) -> bool:
-	"""True when item-level SP or scoped rates require custom incentives."""
+	"""True when item-level SP or scoped rates require custom incentives.
+
+	Runs on every Sales Invoice validate (Desk too): no queries unless the invoice
+	has a sales team, then at most three for the whole team.
+	"""
 	items = _doc_get(invoice_doc, "items") or []
 	for item in items:
 		if _line_sales_person(item):
 			return True
 
 	sales_team = _doc_get(invoice_doc, "sales_team") or []
-	for row in sales_team:
-		sp = row.get("sales_person") if hasattr(row, "get") else getattr(row, "sales_person", None)
-		if sp and _has_any_commission_overrides(sp):
-			return True
-
-	return False
+	return _any_commission_overrides(_row_sales_person(row) for row in sales_team)
 
 
 def _team_has_sales_person(invoice_team) -> bool:
@@ -370,9 +492,7 @@ def validate_sales_person_coverage(
 	has_invoice_team = _team_has_sales_person(invoice_level_team)
 	# Free / zero-net rows do not need a Sales Person (ignore client is_free_item alone)
 	uncovered = [
-		item
-		for item in items
-		if _line_needs_sales_person_coverage(item) and not _line_sales_person(item)
+		item for item in items if _line_needs_sales_person_coverage(item) and not _line_sales_person(item)
 	]
 	if uncovered and not has_invoice_team:
 		frappe.throw(
@@ -447,9 +567,7 @@ def persist_invoice_level_sales_team(invoice_doc, invoice_level) -> None:
 		if not sp:
 			continue
 		pct = flt(
-			m.get("allocated_percentage")
-			if hasattr(m, "get")
-			else getattr(m, "allocated_percentage", 0)
+			m.get("allocated_percentage") if hasattr(m, "get") else getattr(m, "allocated_percentage", 0)
 		)
 		payload.append({"sales_person": sp, "allocated_percentage": pct})
 	invoice_doc.set(FIELD_INVOICE_LEVEL_TEAM, frappe.as_json(payload))
@@ -473,27 +591,70 @@ def load_stored_invoice_level_sales_team(invoice_name: str) -> list[dict] | None
 	return parsed
 
 
-def _legacy_invoice_level_from_original(return_against: str, original_items) -> list[dict]:
-	"""Best-effort recover cashier team for invoices saved before persistence existed."""
-	item_sps = [r.sales_person for r in original_items]
-	if item_sps and all(item_sps):
-		# All lines had item-level SP → no invoice-level fallback
-		return []
-	if not any(item_sps):
-		# Pure invoice-level sale → saved sales_team is the cashier team
-		rows = frappe.get_all(
-			"Sales Team",
-			filters={"parent": return_against, "parenttype": "Sales Invoice"},
-			fields=["sales_person", "allocated_percentage"],
-			order_by="idx",
+def original_has_sales_attribution(invoice_name: str | None) -> bool:
+	"""True when the Sales Invoice has a Sales Team row or an item-level Sales Person."""
+	if not invoice_name:
+		return False
+	if frappe.db.exists("Sales Team", {"parent": invoice_name, "parenttype": "Sales Invoice"}):
+		return True
+	if not frappe.get_meta("Sales Invoice Item").has_field("sales_person"):
+		return False
+	return bool(
+		frappe.db.exists(
+			"Sales Invoice Item",
+			{"parent": invoice_name, "parenttype": "Sales Invoice", "sales_person": ["is", "set"]},
 		)
+	)
+
+
+def _legacy_invoice_level_from_original(return_against: str, original_items) -> list[dict]:
+	"""Best-effort recovery of the cashier team for invoices saved before it was persisted.
+
+	- Every line had an item-level SP → there was no invoice-level fallback.
+	- No line had one → the saved Sales Team *is* the cashier team.
+	- Mixed → the saved Sales Team aggregates both. For each member, the
+	  allocated_amount minus what that member earned through their own item-level
+	  lines is their share of the uncovered lines; those residuals, normalised to
+	  100%, are the cashier team.
+	"""
+	item_sps = [_line_sales_person(r) for r in original_items]
+	if item_sps and all(item_sps):
+		return []
+
+	rows = frappe.get_all(
+		"Sales Team",
+		filters={"parent": return_against, "parenttype": "Sales Invoice"},
+		fields=["sales_person", "allocated_percentage", "allocated_amount"],
+		order_by="idx",
+	)
+	rows = [r for r in rows if r.sales_person]
+
+	if not any(item_sps):
 		return [
 			{"sales_person": r.sales_person, "allocated_percentage": flt(r.allocated_percentage)}
 			for r in rows
-			if r.sales_person
 		]
-	# Mixed legacy — cannot safely recover cashier team from the aggregate
-	return []
+
+	item_cache: dict[str, dict] = {}
+	item_level_amount: dict[str, float] = defaultdict(float)
+	for r in original_items:
+		sp = _line_sales_person(r)
+		if sp and _item_grants_commission(r, item_cache=item_cache):
+			item_level_amount[sp] += abs(flt(_item_get(r, "base_net_amount") or 0))
+
+	residual: dict[str, float] = {}
+	for r in rows:
+		rest = abs(flt(getattr(r, "allocated_amount", 0))) - item_level_amount.get(r.sales_person, 0)
+		if rest > 0.01:
+			residual[r.sales_person] = residual.get(r.sales_person, 0) + rest
+
+	total = sum(residual.values())
+	if not total:
+		return []
+	return [
+		{"sales_person": sp, "allocated_percentage": amount * 100.0 / total}
+		for sp, amount in residual.items()
+	]
 
 
 def apply_return_sales_person_from_original(invoice_doc) -> None:
@@ -513,7 +674,7 @@ def apply_return_sales_person_from_original(invoice_doc) -> None:
 	original_items = frappe.get_all(
 		"Sales Invoice Item",
 		filters={"parent": return_against},
-		fields=["name", "item_code", "sales_person"],
+		fields=["name", "item_code", "sales_person", "base_net_amount"],
 	)
 	by_name = {r.name: r for r in original_items}
 	# Safe item_code fallback only when a single original row exists for that code
@@ -541,16 +702,14 @@ def apply_return_sales_person_from_original(invoice_doc) -> None:
 			orig = by_name.get(ref)
 			if not orig:
 				frappe.throw(
-					_("Return item link {0} does not belong to invoice {1}").format(
-						ref, return_against
-					),
+					_("Return item link {0} does not belong to invoice {1}").format(ref, return_against),
 					title=_("Invalid Return Item"),
 				)
 			if code and orig.item_code and orig.item_code != code:
 				frappe.throw(
-					_(
-						"Return item {0} does not match original row {1} ({2})"
-					).format(code, ref, orig.item_code),
+					_("Return item {0} does not match original row {1} ({2})").format(
+						code, ref, orig.item_code
+					),
 					title=_("Invalid Return Item"),
 				)
 		else:
@@ -662,9 +821,7 @@ def build_sales_team_from_items(invoice_doc, invoice_level_team=None) -> list[di
 		if line_sp:
 			shares = [(line_sp, 1.0)]
 		elif invoice_team:
-			shares = [
-				(m["sales_person"], flt(m["allocated_percentage"]) / 100.0) for m in invoice_team
-			]
+			shares = [(m["sales_person"], flt(m["allocated_percentage"]) / 100.0) for m in invoice_team]
 		else:
 			continue
 
@@ -744,21 +901,59 @@ def build_sales_team_from_items(invoice_doc, invoice_level_team=None) -> list[di
 	return result
 
 
+def _set_row_value(row, fieldname, value) -> None:
+	if isinstance(row, dict):
+		row[fieldname] = value
+	else:
+		setattr(row, fieldname, value)
+
+
 def apply_sales_team_to_invoice(invoice_doc, sales_team_rows: list[dict]) -> None:
-	"""Replace invoice sales_team with computed rows."""
-	invoice_doc.sales_team = []
+	"""Sync invoice sales_team to the computed rows, in place.
+
+	Rows of Sales Persons that stay on the team are updated rather than
+	recreated, so their order, row name and any other (custom) fields survive a
+	rebuild; rows of Sales Persons no longer on the team are removed and new ones
+	appended. ``idx`` is renumbered.
+	"""
+	wanted: dict[str, dict] = {}
 	for row in sales_team_rows or []:
-		if not row.get("sales_person"):
+		sp = row.get("sales_person")
+		if sp and sp not in wanted:
+			wanted[sp] = row
+
+	team = _doc_get(invoice_doc, "sales_team")
+	if team is None:
+		team = []
+		invoice_doc.sales_team = team
+
+	kept: set[str] = set()
+	for row in list(team):
+		sp = _row_sales_person(row)
+		if sp in wanted and sp not in kept:
+			computed = wanted[sp]
+			_set_row_value(row, "allocated_percentage", flt(computed.get("allocated_percentage") or 0))
+			_set_row_value(row, "commission_rate", computed.get("commission_rate"))
+			_set_row_value(row, "incentives", flt(computed.get("incentives") or 0))
+			kept.add(sp)
+		else:
+			team.remove(row)
+
+	for sp, computed in wanted.items():
+		if sp in kept:
 			continue
 		invoice_doc.append(
 			"sales_team",
 			{
-				"sales_person": row["sales_person"],
-				"allocated_percentage": flt(row.get("allocated_percentage") or 0),
-				"commission_rate": row.get("commission_rate"),
-				"incentives": flt(row.get("incentives") or 0),
+				"sales_person": sp,
+				"allocated_percentage": flt(computed.get("allocated_percentage") or 0),
+				"commission_rate": computed.get("commission_rate"),
+				"incentives": flt(computed.get("incentives") or 0),
 			},
 		)
+
+	for idx, row in enumerate(_doc_get(invoice_doc, "sales_team") or [], start=1):
+		_set_row_value(row, "idx", idx)
 
 
 def apply_item_level_contribution(invoice_doc) -> None:

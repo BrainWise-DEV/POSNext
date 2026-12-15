@@ -791,9 +791,15 @@ async function searchCachedCustomers(searchTerm = "", limit = 20) {
 			.filter((cust) => {
 				const name = (cust.customer_name || "").toLowerCase();
 				const mobile = (cust.mobile_no || "").toLowerCase();
+				const email = (cust.email_id || "").toLowerCase();
 				const id = (cust.name || "").toLowerCase();
 
-				return name.includes(term) || mobile.includes(term) || id.includes(term);
+				return (
+					name.includes(term) ||
+					mobile.includes(term) ||
+					email.includes(term) ||
+					id.includes(term)
+				);
 			})
 			.slice(0, limit || allCustomers.length);
 
@@ -849,8 +855,15 @@ async function cacheItemsFromServer(items, batchSize) {
 		// Process all batches in single transaction (ACID + 10x performance boost)
 		await db.transaction("rw", "items", "item_prices", "settings", async () => {
 			for (const batch of batches) {
+				// Keep cached batch/serial data: server item rows don't carry it
+				const existing = await db
+					.table("items")
+					.bulkGet(batch.map((item) => item.item_code));
+
 				// Normalize data using helper (zero-copy where possible)
-				const processedItems = batch.map((item) => ({
+				const processedItems = batch.map((item, index) => ({
+					batch_no_data: existing[index]?.batch_no_data,
+					serial_no_data: existing[index]?.serial_no_data,
 					...item,
 					barcodes: extractBarcodes(item),
 				}));
@@ -947,8 +960,10 @@ async function cacheItemsFromServer(items, batchSize) {
 	}
 }
 
+const MAX_CACHED_CUSTOMERS = 50;
+
 /**
- * Cache customers with transaction support
+ * Cache customers with transaction support (strictly bounded to MAX_CACHED_CUSTOMERS)
  * @param {Array<Object>} customers - Customers to cache
  * @returns {Promise<Object>} Result
  */
@@ -961,19 +976,32 @@ async function cacheCustomersFromServer(customers) {
 
 	try {
 		const db = await initDB();
+		const now = Date.now();
+		const incoming = customers
+			.filter((c) => c?.name && !c.disabled)
+			.slice(0, MAX_CACHED_CUSTOMERS)
+			.map((c, idx) => ({ ...c, _cached_at: now - idx }));
 
-		// Use transaction for consistency
+		// Use transaction for consistency and enforce bounded PII retention
 		await db.transaction("rw", "customers", "settings", async () => {
-			// Batch insert in chunks
-			const batches = chunkArray(customers, CONFIG.BATCH_SIZE);
-			for (const batch of batches) {
-				await db.table("customers").bulkPut(batch);
+			if (incoming.length > 0) {
+				await db.table("customers").bulkPut(incoming);
+			}
+
+			// Evict oldest cached entries if total exceeds MAX_CACHED_CUSTOMERS
+			const all = await db.table("customers").toArray();
+			if (all.length > MAX_CACHED_CUSTOMERS) {
+				all.sort((a, b) => (b._cached_at || 0) - (a._cached_at || 0));
+				const toEvict = all.slice(MAX_CACHED_CUSTOMERS).map((c) => c.name);
+				if (toEvict.length > 0) {
+					await db.table("customers").bulkDelete(toEvict);
+				}
 			}
 
 			// Update metadata
 			await db.table("settings").put({
 				key: "customers_last_sync",
-				value: Date.now(),
+				value: now,
 			});
 		});
 
@@ -983,9 +1011,9 @@ async function cacheCustomersFromServer(customers) {
 		// Invalidate cache
 		invalidateCache("customers:");
 
-		log.success(`Cached ${customers.length} customers in ${duration}ms`);
+		log.success(`Cached ${incoming.length} customers in ${duration}ms (cap: ${MAX_CACHED_CUSTOMERS})`);
 
-		return { success: true, count: customers.length, duration };
+		return { success: true, count: incoming.length, duration };
 	} catch (error) {
 		recordMetric("cacheCustomers", performance.now() - startTime, true);
 		log.error("Error caching customers", error);
@@ -1440,21 +1468,15 @@ async function updateStockQuantities(stockUpdates) {
 				continue;
 			}
 
-			// Get the cached item
-			const item = await db.table("items").get(item_code);
+			// Update only the stock fields: a whole-row put would drop batch/serial data written meanwhile
+			const changes = {
+				actual_qty: actual_qty !== undefined ? actual_qty : stock_qty,
+				stock_qty: stock_qty !== undefined ? stock_qty : actual_qty,
+				...(warehouse ? { warehouse } : {}),
+			};
 
-			if (!item) {
-				continue;
-			}
-
-			// Update stock quantities for this warehouse
-			item.actual_qty = actual_qty !== undefined ? actual_qty : stock_qty;
-			item.stock_qty = stock_qty !== undefined ? stock_qty : actual_qty;
-			item.warehouse = warehouse || item.warehouse;
-
-			// Save updated item back to cache
-			await db.table("items").put(item);
-			updatedCount++;
+			// update() returns 0 when the item is not cached
+			updatedCount += await db.table("items").update(item_code, changes);
 		}
 
 		// Update the last sync timestamp so cache tooltip shows latest update

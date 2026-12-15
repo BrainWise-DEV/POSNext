@@ -5,6 +5,8 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import cint, flt
 
+from pos_next.api.security import ensure_desk_user, ensure_pos_user, is_pos_supervisor
+
 
 class POSSettings(Document):
 	def validate(self):
@@ -93,22 +95,22 @@ def get_pos_settings(pos_profile):
 	source of truth, preventing confusion when the checkbox appears enabled
 	but the global setting was changed elsewhere.
 	"""
-	from frappe import _
-
+	ensure_desk_user()
 	if not pos_profile:
 		return None
 
-	# Check if user has access to this POS Profile
-	has_access = frappe.db.exists("POS Profile User", {"parent": pos_profile, "user": frappe.session.user})
+	ensure_pos_user(pos_profile)
 
-	if not has_access and not frappe.has_permission("POS Settings", "read"):
-		frappe.throw(_("You don't have access to this POS Profile"))
+	from pos_next.api.constants import merge_pos_settings
 
-	settings = frappe.db.get_value("POS Settings", {"pos_profile": pos_profile}, "*", as_dict=True)
+	row = frappe.db.get_value("POS Settings", {"pos_profile": pos_profile}, "*", as_dict=True)
 
 	# If no settings exist, create default settings
-	if not settings:
-		settings = create_default_settings(pos_profile)
+	if not row:
+		row = create_default_settings(pos_profile)
+
+	# Runtime flags (miraaya_installed, magento_loyalty_available) are not columns
+	settings = merge_pos_settings(row)
 
 	# Inject the current global Stock Settings value for transparency
 	# This helps UI reflect the actual state even if multiple POS Settings exist
@@ -116,11 +118,9 @@ def get_pos_settings(pos_profile):
 		frappe.db.get_single_value("Stock Settings", "allow_negative_stock") or 0
 	)
 
-	from pos_next.api.pos_profile import _is_magento_loyalty_available
-	from pos_next.services.miraaya_loyalty import is_miraaya_loyalty_available
+	from pos_next.integrations.registry import extend_bootstrap_settings
 
-	settings["magento_loyalty_available"] = _is_magento_loyalty_available(pos_profile)
-	settings["miraaya_installed"] = is_miraaya_loyalty_available()
+	extend_bootstrap_settings(settings, pos_profile)
 
 	return settings
 
@@ -138,6 +138,7 @@ def create_default_settings(pos_profile):
 @frappe.whitelist()
 def update_pos_settings(pos_profile, settings):
 	"""Update POS Settings for a POS Profile"""
+	ensure_desk_user()
 	import json
 
 	from frappe import _
@@ -145,11 +146,9 @@ def update_pos_settings(pos_profile, settings):
 	if isinstance(settings, str):
 		settings = json.loads(settings)
 
-	# Check if user has access to this POS Profile
-	has_access = frappe.db.exists("POS Profile User", {"parent": pos_profile, "user": frappe.session.user})
-
-	if not has_access and not frappe.has_permission("POS Settings", "write"):
-		frappe.throw(_("You don't have permission to update this POS Profile"))
+	# Only supervisors or users with POS Settings write permission may update settings
+	if not is_pos_supervisor() and not frappe.has_permission("POS Settings", "write"):
+		frappe.throw(_("You don't have permission to update POS Settings"), frappe.PermissionError)
 
 	# Check if settings exist
 	existing = frappe.db.exists("POS Settings", {"pos_profile": pos_profile})
