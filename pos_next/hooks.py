@@ -113,6 +113,8 @@ before_migrate = [
 	# Before sync_fixtures: the Custom DocPerm fixture must not drop standard roles.
 	"pos_next.install.keep_standard_permissions",
 	"pos_next.install.preserve_standard_permissions",
+	# Clear any queued Role Profile lock left by an earlier migrate without workers running.
+	"pos_next.install.unlock_fixture_role_profiles",
 ]
 after_migrate = "pos_next.install.after_migrate"
 
