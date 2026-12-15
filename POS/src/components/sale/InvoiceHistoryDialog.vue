@@ -227,6 +227,7 @@
 <script setup>
 import { useFormatters } from "@/composables/useFormatters";
 import { useToast } from "@/composables/useToast";
+import { usePOSSettingsStore } from "@/stores/posSettings";
 import {
 	DEFAULT_CURRENCY,
 	DEFAULT_LOCALE,
@@ -238,6 +239,7 @@ import { computed, ref, watch } from "vue";
 import ReturnInvoiceDialog from "./ReturnInvoiceDialog.vue";
 
 const { showError } = useToast();
+const posSettingsStore = usePOSSettingsStore();
 const { formatDate, formatTime } = useFormatters();
 
 const props = defineProps({
@@ -399,8 +401,12 @@ function canCreateReturn(invoice) {
 	// 1. Invoice is submitted (docstatus === 1)
 	// 2. Not already a return invoice
 	// 3. Status is not "Credit Note Issued" (already has a return)
+	// 4. POS Settings "Allow Return" is on (D-R3-10)
 	return (
-		invoice.docstatus === 1 && !invoice.is_return && invoice.status !== "Credit Note Issued"
+		posSettingsStore.allowReturn &&
+		invoice.docstatus === 1 &&
+		!invoice.is_return &&
+		invoice.status !== "Credit Note Issued"
 	);
 }
 

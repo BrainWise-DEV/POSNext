@@ -438,7 +438,9 @@ def _has_active_friends_and_family_discount(pos_profile: str | None, customer: s
 	if not pos_profile or not customer:
 		return 0.0
 	try:
-		from posnext_promotions.promotions.friends_and_family import check_customer_eligibility
+		check_customer_eligibility = frappe.get_attr(
+			"posnext_promotions.promotions.friends_and_family.check_customer_eligibility"
+		)
 
 		res = check_customer_eligibility(customer=customer, pos_profile=pos_profile)
 		if isinstance(res, dict) and res.get("eligible"):
