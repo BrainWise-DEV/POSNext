@@ -39,6 +39,28 @@ def preserve_standard_permissions():
 			setup_custom_perms(doctype)
 
 
+def unlock_fixture_role_profiles():
+	"""Clear any queued-job lock left on Role Profile fixtures before sync_fixtures.
+
+	``RoleProfile.on_update`` locks the document while ``update_all_users`` is
+	queued in the background (except during install/test). When ``bench migrate``
+	runs twice without a worker running between runs (e.g., CI or maintenance
+	deployments), the second ``sync_fixtures`` would otherwise fail with
+	``DocumentLockedError``.
+	"""
+	path = frappe.get_app_path("pos_next", "fixtures", "role_profile.json")
+	try:
+		rows = frappe.get_file_json(path) or []
+	except FileNotFoundError:
+		return
+	for row in rows:
+		name = row.get("name") or row.get("role_profile")
+		if name and frappe.db.exists("Role Profile", name):
+			doc = frappe.get_doc("Role Profile", name)
+			if doc.is_locked:
+				doc.unlock()
+
+
 def after_install():
 	"""Hook that runs after app installation"""
 	try:
