@@ -16,7 +16,6 @@
 
 import { useToast } from "@/composables/useToast";
 import {
-	cacheCustomersFromServer,
 	cachePaymentMethodsFromServer,
 	cacheSalesPersonsFromServer,
 	syncOfflineInvoices,
@@ -109,7 +108,7 @@ export const usePOSSyncStore = defineStore("posSync", () => {
 
 	/** Combined pending invoices + expenses for header badge */
 	const totalPendingCount = computed(
-		() => pendingInvoicesCount.value + pendingExpensesCount.value,
+		() => pendingInvoicesCount.value + pendingExpensesCount.value
 	);
 
 	const hasPendingExpenses = computed(() => pendingExpensesCount.value > 0);
@@ -407,17 +406,19 @@ export const usePOSSyncStore = defineStore("posSync", () => {
 						{
 							pos_profile: currentProfile.name,
 							pos_opening_shift: posOpeningShift,
-						},
+						}
 					);
 					if (expenseDialogData) {
 						const ok = await cacheExpenseDialogData(
 							currentProfile.name,
 							posOpeningShift,
-							JSON.parse(JSON.stringify(expenseDialogData)),
+							JSON.parse(JSON.stringify(expenseDialogData))
 						);
 						if (ok) {
 							log.success(
-								`Cached expense dialog data (${expenseDialogData.expense_accounts?.length || 0} accounts)`,
+								`Cached expense dialog data (${
+									expenseDialogData.expense_accounts?.length || 0
+								} accounts)`
 							);
 						} else {
 							log.warn("Expense dialog cache write failed");
@@ -428,13 +429,9 @@ export const usePOSSyncStore = defineStore("posSync", () => {
 				}
 			}
 
-			// Load customers if cache needs refresh
+			// Customers are searched live on the server and cached in a bounded offline cache
+			// (recent/selected/initial page via customerSearchStore), so do not bulk-preload them here.
 			if (!cacheReady || needsRefresh) {
-				showSuccess(__("Loading customers for offline use..."));
-
-				const customersData = await cacheCustomersFromServer(currentProfile.name);
-				await cacheData([], customersData.customers || []);
-
 				showSuccess(__("Data is ready for offline use"));
 			}
 

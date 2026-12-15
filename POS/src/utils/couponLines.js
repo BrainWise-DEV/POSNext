@@ -69,7 +69,9 @@ export function restorePreCouponDiscount(item) {
 export function preCouponLineDiscount(item) {
 	const pre = preCouponDiscount(item);
 	const unitPrice =
-		item.is_rate_manually_edited === 1 ? Number(item.rate) || 0 : Number(item.price_list_rate || item.rate) || 0;
+		item.is_rate_manually_edited === 1
+			? Number(item.rate) || 0
+			: Number(item.price_list_rate || item.rate) || 0;
 	const qty = Number(item.quantity) || 0;
 	const base = roundCurrency(roundCurrency(unitPrice) * qty);
 	if (pre.discount_percentage > 0) return unitRateLineDiscount(unitPrice, qty, pre.discount_percentage);
@@ -82,7 +84,9 @@ export function preCouponLineDiscount(item) {
  */
 export function stackedUnitRateDiscount(item, serverRate) {
 	const unitPrice =
-		item.is_rate_manually_edited === 1 ? Number(item.rate) || 0 : Number(item.price_list_rate || item.rate) || 0;
+		item.is_rate_manually_edited === 1
+			? Number(item.rate) || 0
+			: Number(item.price_list_rate || item.rate) || 0;
 	const qty = Number(item.quantity) || 0;
 	const perUnit = Math.max(roundCurrency(unitPrice) - roundCurrency(serverRate), 0);
 	return roundCurrency(perUnit * qty);

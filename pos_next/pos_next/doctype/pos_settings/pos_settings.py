@@ -6,6 +6,8 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import cint, flt
 
+from pos_next.api.security import ensure_desk_user, ensure_pos_user, is_pos_supervisor
+
 
 class POSSettings(Document):
 	def onload(self):
@@ -154,16 +156,11 @@ def get_pos_settings(pos_profile: str | None = None) -> dict | None:
 	source of truth, preventing confusion when the checkbox appears enabled
 	but the global setting was changed elsewhere.
 	"""
-	from frappe import _
-
+	ensure_desk_user()
 	if not pos_profile:
 		return None
 
-	# Check if user has access to this POS Profile
-	has_access = frappe.db.exists("POS Profile User", {"parent": pos_profile, "user": frappe.session.user})
-
-	if not has_access and not frappe.has_permission("POS Settings", "read"):
-		frappe.throw(_("You don't have access to this POS Profile"))
+	ensure_pos_user(pos_profile)
 
 	from pos_next.api.constants import merge_pos_settings
 
@@ -203,10 +200,12 @@ def create_default_settings(pos_profile):
 def update_pos_settings(pos_profile: str, settings: str | dict) -> dict:
 	"""Update POS Settings for a POS Profile.
 
-	Needs write on the row, and (unless the user manages verification) to be a
-	user of that POS Profile. Fields above permlevel 0 (Customer Verification)
-	are reset by ``Document.save`` for users without write at that level.
+	Needs write on the row, and (unless the user is a supervisor or manages
+	verification) to be a user of that POS Profile. Fields above permlevel 0
+	(Customer Verification) are reset by ``Document.save`` for users without
+	write at that level.
 	"""
+	ensure_desk_user()
 	import json
 
 	from frappe import _
@@ -222,7 +221,11 @@ def update_pos_settings(pos_profile: str, settings: str | dict) -> dict:
 	if not pos_profile:
 		frappe.throw(_("POS Profile is required."), frappe.PermissionError)
 
-	if not can_manage_verification():
+	# Only supervisors or users with POS Settings write permission may update settings
+	if not is_pos_supervisor() and not frappe.has_permission("POS Settings", "write"):
+		frappe.throw(_("You don't have permission to update POS Settings"), frappe.PermissionError)
+
+	if not is_pos_supervisor() and not can_manage_verification():
 		is_profile_user = frappe.db.exists(
 			"POS Profile User", {"parent": pos_profile, "user": frappe.session.user}
 		)

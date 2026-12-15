@@ -41,6 +41,7 @@ from frappe import _
 from frappe.utils import cint, now_datetime
 
 from pos_next import utils
+from pos_next.api.security import ensure_desk_user, ensure_pos_user
 from pos_next.integrations import otp, registry
 from pos_next.utils import validate_pos_profile_access
 
@@ -515,6 +516,9 @@ def _guarded(action, fn, *args):
 @frappe.whitelist(methods=["POST"])
 def send_email_otp(customer: str, email: str | None = None, pos_profile: str | None = None) -> dict:
 	"""Send a verification code to the customer's saved email."""
+	ensure_desk_user()
+	if pos_profile:
+		ensure_pos_user(pos_profile)
 	return _guarded("send", _send_email_otp, customer, email, pos_profile)
 
 
@@ -581,6 +585,9 @@ def verify_email_otp(
 	customer: str, otp: str, email: str | None = None, pos_profile: str | None = None
 ) -> dict:
 	"""Verify the ``OTP_LENGTH``-digit code. Success only when the provider answers ok + ``verified``."""
+	ensure_desk_user()
+	if pos_profile:
+		ensure_pos_user(pos_profile)
 	code_in = str(otp or "").translate(_ARABIC_DIGITS).strip()
 	return _guarded("verify", _verify_email_otp, customer, code_in, email, pos_profile)
 
@@ -666,6 +673,7 @@ def _call_verify(provider, ctx, code):
 @frappe.whitelist()
 def get_email_verification_status(customer: str) -> dict:
 	"""Local read of the verification flags (no provider call)."""
+	ensure_desk_user()
 	if not frappe.has_permission("Customer", "read", customer):
 		frappe.throw(_("You don't have permission to read this customer"), frappe.PermissionError)
 	meta = frappe.get_meta("Customer")

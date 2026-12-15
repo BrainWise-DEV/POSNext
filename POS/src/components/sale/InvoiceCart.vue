@@ -284,7 +284,7 @@
 								class="absolute inset-y-0 start-0 ps-3 flex items-center pointer-events-none"
 							>
 								<svg
-									v-if="customersLoaded"
+									v-if="!customersSearching"
 									class="w-4 h-4 text-gray-400"
 									fill="none"
 									stroke="currentColor"
@@ -303,7 +303,7 @@
 								></div>
 							</div>
 
-							<!-- Native Input for Instant Search -->
+							<!-- Native Input for Server-Backed Customer Search -->
 							<input
 								ref="customerSearchInputRef"
 								id="cart-customer-search"
@@ -315,7 +315,7 @@
 								type="text"
 								:placeholder="__('Search or add customer...')"
 								class="w-full h-10 ps-9 pe-3 text-xs border border-gray-200 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent shadow-sm transition-shadow"
-								:disabled="!customersLoaded"
+								:disabled="!posProfile"
 								@keydown="handleKeydown"
 								autocomplete="off"
 								:aria-label="__('Search customer in cart')"
@@ -458,14 +458,32 @@
 								}}</span>
 							</div>
 							<div class="flex-1 min-w-0 pointer-events-none">
-								<p dir="auto" class="text-[11px] font-semibold text-gray-900 truncate">
+								<p
+									dir="auto"
+									class="text-[11px] font-semibold text-gray-900 truncate"
+								>
 									{{ cust.customer_name }}
 								</p>
-								<p v-if="cust.mobile_no" dir="ltr" class="text-[9px] text-gray-600 text-start">
+								<p
+									v-if="cust.mobile_no"
+									dir="ltr"
+									class="text-[9px] text-gray-600 text-start"
+								>
 									{{ cust.mobile_no }}
 								</p>
 							</div>
 						</button>
+					</div>
+
+					<!-- Searching State -->
+					<div
+						v-else-if="customersSearching && customerSearch.trim().length >= 2"
+						class="px-2 py-2 text-center text-[11px] text-gray-500 flex items-center justify-center gap-1.5"
+					>
+						<div
+							class="animate-spin rounded-full h-3 w-3 border-b-2 border-blue-500"
+						></div>
+						<span>{{ __("Searching customers...") }}</span>
 					</div>
 
 					<!-- No Results + Create New Option -->
@@ -723,9 +741,14 @@
 						class="flex-1 flex items-center gap-1.5 px-2.5 py-2 min-w-0 text-start"
 						:aria-label="__('Coupon')"
 					>
-						<FeatherIcon name="tag" class="w-3.5 h-3.5 text-emerald-700 flex-shrink-0" />
+						<FeatherIcon
+							name="tag"
+							class="w-3.5 h-3.5 text-emerald-700 flex-shrink-0"
+						/>
 						<span class="text-xs font-bold text-emerald-800 truncate" dir="ltr">
-							{{ cartStore.appliedCoupon.code }} −{{ formatCurrency(cartStore.appliedCoupon.amount) }}
+							{{ cartStore.appliedCoupon.code }} −{{
+								formatCurrency(cartStore.appliedCoupon.amount)
+							}}
 						</span>
 					</button>
 					<button
@@ -769,17 +792,17 @@
 		</div>
 
 		<!-- Cart Items -->
-		<div class="flex-1 overflow-y-auto p-0.5 sm:p-1.5 bg-gray-50">
+		<div class="flex-1 min-h-0 overflow-y-auto p-0.5 sm:p-1.5 bg-gray-50">
 			<div
 				v-if="items.length === 0"
-				class="flex flex-col items-center justify-center min-h-full px-3 sm:px-4 py-6"
+				class="flex flex-col items-center justify-center min-h-full px-3 sm:px-4 pt-2 pb-4 sm:pt-3 sm:pb-5"
 			>
 				<!-- Empty Cart Icon & Message -->
 				<div
-					class="w-14 h-14 sm:w-16 sm:h-16 bg-gray-100 rounded-full flex items-center justify-center mb-3"
+					class="w-10 h-10 sm:w-11 sm:h-11 bg-gray-100 rounded-full flex items-center justify-center mb-1.5"
 				>
 					<svg
-						class="h-7 w-7 sm:h-8 sm:w-8 text-gray-400"
+						class="h-5 w-5 sm:h-6 sm:w-6 text-gray-400"
 						fill="none"
 						stroke="currentColor"
 						viewBox="0 0 24 24"
@@ -792,27 +815,27 @@
 						/>
 					</svg>
 				</div>
-				<p class="text-xs sm:text-sm font-semibold text-gray-900 mb-1">
+				<p class="text-xs sm:text-sm font-semibold text-gray-900 mb-0.5">
 					{{ __("Your cart is empty") }}
 				</p>
-				<p class="text-[10px] sm:text-xs text-gray-500 mb-5 sm:mb-6">
+				<p class="text-[10px] sm:text-xs text-gray-500 mb-3">
 					{{ __("Select items to start or choose a quick action") }}
 				</p>
 
 				<!-- Quick Actions Grid -->
-				<div class="grid grid-cols-2 gap-2 sm:gap-2.5 w-full max-w-lg">
+				<div class="grid grid-cols-2 gap-2 w-full max-w-lg pb-2">
 					<!-- View Shift -->
 					<button
 						type="button"
 						@click="$emit('view-shift')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-blue-300 hover:bg-blue-50 active:bg-blue-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-blue-300 hover:bg-blue-50 active:bg-blue-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('View current shift details')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-blue-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-blue-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-blue-50 rounded-full flex items-center justify-center group-hover:bg-blue-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-blue-600"
+								class="w-4 h-4 text-blue-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -831,7 +854,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("View Shift")
 						}}</span>
 					</button>
@@ -840,14 +863,14 @@
 					<button
 						type="button"
 						@click="$emit('show-drafts')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-purple-300 hover:bg-purple-50 active:bg-purple-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-purple-300 hover:bg-purple-50 active:bg-purple-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('Draft Invoices')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-purple-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-purple-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-purple-50 rounded-full flex items-center justify-center group-hover:bg-purple-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-purple-600"
+								class="w-4 h-4 text-purple-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -860,7 +883,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("Draft Invoices")
 						}}</span>
 					</button>
@@ -869,14 +892,14 @@
 					<button
 						type="button"
 						@click="$emit('show-history')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-gray-300 hover:bg-gray-50 active:bg-gray-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-gray-300 hover:bg-gray-50 active:bg-gray-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('View invoice history')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-gray-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-gray-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-gray-50 rounded-full flex items-center justify-center group-hover:bg-gray-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-gray-600"
+								class="w-4 h-4 text-gray-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -889,7 +912,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("Invoice History")
 						}}</span>
 					</button>
@@ -899,14 +922,14 @@
 						v-if="settingsStore.allowReturn"
 						type="button"
 						@click="$emit('show-return')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-red-300 hover:bg-red-50 active:bg-red-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-red-300 hover:bg-red-50 active:bg-red-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('Process return invoice')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-red-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-red-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-red-50 rounded-full flex items-center justify-center group-hover:bg-red-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-red-600"
+								class="w-4 h-4 text-red-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -919,7 +942,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("Return Invoice")
 						}}</span>
 					</button>
@@ -929,14 +952,14 @@
 						v-if="allowPosExpense"
 						type="button"
 						@click="$emit('show-expense')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-amber-300 hover:bg-amber-50 active:bg-amber-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-amber-300 hover:bg-amber-50 active:bg-amber-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('Record POS expense')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-amber-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-amber-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-amber-50 rounded-full flex items-center justify-center group-hover:bg-amber-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-amber-600"
+								class="w-4 h-4 text-amber-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -949,7 +972,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("POS Expense")
 						}}</span>
 					</button>
@@ -958,14 +981,14 @@
 					<button
 						type="button"
 						@click="$emit('close-shift')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-orange-300 hover:bg-orange-50 active:bg-orange-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-orange-300 hover:bg-orange-50 active:bg-orange-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('Close current shift')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-orange-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-orange-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-orange-50 rounded-full flex items-center justify-center group-hover:bg-orange-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-orange-600"
+								class="w-4 h-4 text-orange-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -978,7 +1001,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("Close Shift")
 						}}</span>
 					</button>
@@ -987,14 +1010,14 @@
 					<button
 						type="button"
 						@click="$emit('create-customer', '')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-green-300 hover:bg-green-50 active:bg-green-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-green-300 hover:bg-green-50 active:bg-green-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('Create new customer')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-green-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-green-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-green-50 rounded-full flex items-center justify-center group-hover:bg-green-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-green-600"
+								class="w-4 h-4 text-green-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -1007,7 +1030,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("Create Customer")
 						}}</span>
 					</button>
@@ -1016,14 +1039,14 @@
 					<button
 						type="button"
 						@click="$emit('show-shift-history')"
-						class="flex flex-col items-center justify-center p-3 sm:p-4 bg-white border border-gray-200 rounded-lg hover:border-indigo-300 hover:bg-indigo-50 active:bg-indigo-100 transition-colors shadow-sm hover:shadow touch-manipulation group"
+						class="flex items-center justify-start gap-2.5 p-2.5 min-h-[48px] bg-white border border-gray-200 rounded-lg hover:border-indigo-300 hover:bg-indigo-50 active:bg-indigo-100 transition-colors shadow-sm hover:shadow touch-manipulation group text-start"
 						:title="__('View shift history')"
 					>
 						<div
-							class="w-9 h-9 sm:w-10 sm:h-10 bg-indigo-50 rounded-full flex items-center justify-center mb-2 group-hover:bg-indigo-100 transition-colors"
+							class="w-8 h-8 shrink-0 bg-indigo-50 rounded-full flex items-center justify-center group-hover:bg-indigo-100 transition-colors"
 						>
 							<svg
-								class="w-5 h-5 text-indigo-600"
+								class="w-4 h-4 text-indigo-600"
 								fill="none"
 								stroke="currentColor"
 								viewBox="0 0 24 24"
@@ -1036,7 +1059,7 @@
 								/>
 							</svg>
 						</div>
-						<span class="text-[11px] sm:text-xs font-semibold text-gray-700">{{
+						<span class="text-[11px] sm:text-xs font-semibold text-gray-700 leading-tight">{{
 							__("Shift History")
 						}}</span>
 					</button>
@@ -1095,7 +1118,9 @@
 
 							<div class="flex-1 min-w-0">
 								<!-- Name and line total; the total wraps under the name below 1100px -->
-								<div class="flex flex-col min-[1100px]:flex-row min-[1100px]:items-start gap-x-2">
+								<div
+									class="flex flex-col min-[1100px]:flex-row min-[1100px]:items-start gap-x-2"
+								>
 									<h4
 										dir="auto"
 										class="flex-1 min-w-0 text-sm font-semibold text-gray-900 leading-snug line-clamp-2"
@@ -1106,8 +1131,15 @@
 										<div class="text-base font-bold text-[#1d2433]">
 											{{ formatCurrency(getLineAmount(item)) }}
 										</div>
-										<div v-if="lineSaving(item) > 0" class="text-xs text-gray-500 line-through">
-											{{ formatCurrency(getLineAmount(item) + lineSaving(item)) }}
+										<div
+											v-if="lineSaving(item) > 0"
+											class="text-xs text-gray-500 line-through"
+										>
+											{{
+												formatCurrency(
+													getLineAmount(item) + lineSaving(item)
+												)
+											}}
 										</div>
 									</div>
 								</div>
@@ -1121,11 +1153,18 @@
 										<bdi>{{ formatQuantity(item.quantity) }}</bdi>
 										<span aria-hidden="true">×</span>
 										<s v-if="getLineStrikePrice(item)" class="text-gray-500"
-											><bdi>{{ formatCurrency(getLineStrikePrice(item)) }}</bdi></s
+											><bdi>{{
+												formatCurrency(getLineStrikePrice(item))
+											}}</bdi></s
 										>
-										<bdi :class="getLineStrikePrice(item) ? 'font-semibold text-[#0f7a4a]' : ''">{{
-											formatCurrency(getLineNetRate(item))
-										}}</bdi>
+										<bdi
+											:class="
+												getLineStrikePrice(item)
+													? 'font-semibold text-[#0f7a4a]'
+													: ''
+											"
+											>{{ formatCurrency(getLineNetRate(item)) }}</bdi
+										>
 									</span>
 									<!-- Discount Badge (hide when same-item free gift is bundled on this line) -->
 									<div
@@ -1176,7 +1215,10 @@
 									<span v-if="item.batch_no" :class="batchExpiryClass(item)">
 										{{ __("Batch {0}", [item.batch_no]) }}
 										<template v-if="batchExpiry(item)">
-											· {{ __("expires {0}", [formatDate(batchExpiry(item))]) }}
+											·
+											{{
+												__("expires {0}", [formatDate(batchExpiry(item))])
+											}}
 										</template>
 									</span>
 									<span
@@ -1214,7 +1256,10 @@
 										<span
 											class="flex items-center h-10 px-2 rounded-md bg-blue-50 border border-blue-200 text-sm font-bold text-blue-700 tabular-nums"
 										>
-											<FeatherIcon name="hash" class="w-3.5 h-3.5 me-0.5" />{{ item.quantity }}
+											<FeatherIcon
+												name="hash"
+												class="w-3.5 h-3.5 me-0.5"
+											/>{{ item.quantity }}
 										</span>
 										<button
 											type="button"
@@ -1299,23 +1344,33 @@
 													: __('Click to change unit')
 											"
 										>
-											{{ item.uom || item.stock_uom || __("Nos", null, "UOM") }}
+											{{
+												item.uom ||
+												item.stock_uom ||
+												__("Nos", null, "UOM")
+											}}
 											<FeatherIcon
 												name="chevron-down"
 												:class="[
 													'w-3.5 h-3.5 transition-transform',
-													openUomDropdown === `${item.item_code}-${item.uom}`
+													openUomDropdown ===
+													`${item.item_code}-${item.uom}`
 														? 'rotate-180'
 														: '',
 												]"
 											/>
 										</button>
 										<div
-											v-if="openUomDropdown === `${item.item_code}-${item.uom}`"
+											v-if="
+												openUomDropdown === `${item.item_code}-${item.uom}`
+											"
 											class="absolute top-full start-0 mt-0.5 bg-white border border-gray-200 rounded-md shadow-xl z-50 min-w-full overflow-hidden"
 										>
 											<button
-												v-for="uom in [item.stock_uom, ...item.item_uoms.map((u) => u.uom)]"
+												v-for="uom in [
+													item.stock_uom,
+													...item.item_uoms.map((u) => u.uom),
+												]"
 												:key="uom"
 												type="button"
 												@click="selectUom(item, uom)"
@@ -1357,7 +1412,11 @@
 											<span class="truncate">{{ savingTitle(item) }}</span>
 										</span>
 										<span class="font-bold tabular-nums flex-shrink-0">
-											{{ __("You save {0}", [formatCurrency(lineSaving(item))]) }}
+											{{
+												__("You save {0}", [
+													formatCurrency(lineSaving(item)),
+												])
+											}}
 										</span>
 									</div>
 									<div
@@ -1477,18 +1536,27 @@
 					class="flex items-center justify-between gap-2 mb-0.5 bg-emerald-50 rounded px-1.5 py-1 -mx-0.5"
 				>
 					<div class="flex items-center gap-1.5 min-w-0">
-						<FeatherIcon name="tag" class="w-3.5 h-3.5 text-emerald-700 flex-shrink-0" />
-						<span class="text-xs font-bold text-emerald-800">{{ __("Customer saves") }}</span>
+						<FeatherIcon
+							name="tag"
+							class="w-3.5 h-3.5 text-emerald-700 flex-shrink-0"
+						/>
+						<span class="text-xs font-bold text-emerald-800">{{
+							__("Customer saves")
+						}}</span>
 						<span
 							v-if="cartStore.appliedCoupon"
 							class="inline-flex items-center rounded-full border border-emerald-300 bg-white ps-2 text-[11px] font-bold text-emerald-800 min-w-0"
 						>
-							<span class="truncate" dir="ltr">{{ cartStore.appliedCoupon.code }}</span>
+							<span class="truncate" dir="ltr">{{
+								cartStore.appliedCoupon.code
+							}}</span>
 							<button
 								type="button"
 								@click="cartStore.removeDiscountFromCart()"
 								class="w-7 h-6 flex items-center justify-center hover:text-red-700"
-								:aria-label="__('Remove coupon {0}', [cartStore.appliedCoupon.code])"
+								:aria-label="
+									__('Remove coupon {0}', [cartStore.appliedCoupon.code])
+								"
 							>
 								<FeatherIcon name="x" class="w-3 h-3" />
 							</button>
@@ -1795,7 +1863,7 @@ const {
 	getCartSortIconState,
 } = useCartSort(
 	() => props.items,
-	computed(() => settingsStore.cartLifo),
+	computed(() => settingsStore.cartLifo)
 );
 
 /**
@@ -1858,9 +1926,10 @@ const customerSearch = ref(""); // Current search query
 const customerSearchContainer = ref(null); // Ref to search container for click-outside detection
 const customerSearchFocused = ref(false); // Track if search input is focused
 const customerSearchInputRef = ref(null); // Ref to the native search input element
-// Use Pinia store for allCustomers (shared with CustomerDialog, synced on customer creation)
-const allCustomers = computed(() => customerSearchStore.allCustomers);
-const customersLoaded = computed(() => customerSearchStore.allCustomers.length > 0);
+// Use Pinia store for server-backed customer search (shared with CustomerDialog)
+const customersSearching = computed(
+	() => customerSearchStore.searching || customerSearchStore.loading
+);
 const selectedIndex = ref(-1); // Keyboard navigation index for search results
 const availableGiftCards = ref([]); // Available gift cards for current customer
 const previousCustomer = ref(null); // Store previous customer for restore on blur
@@ -1891,10 +1960,19 @@ const cartSortContainer = ref(null);
  * This ensures customers are synced across all components (InvoiceCart, CustomerDialog).
  * New customers are immediately available after creation without page refresh.
  */
-// Load customers via the shared Pinia store (if not already loaded)
+// Load bounded initial customer suggestions via the shared Pinia store
 if (props.posProfile) {
 	customerSearchStore.loadAllCustomers(props.posProfile);
 }
+
+watch(
+	() => props.posProfile,
+	(newProfile) => {
+		if (newProfile) {
+			customerSearchStore.loadAllCustomers(newProfile);
+		}
+	}
+);
 
 // Load offers on component init (uses shared store method to prevent duplicate fetches)
 // ensureOffersFetched handles both online/offline cases and caching
@@ -2016,62 +2094,24 @@ watch(
 const appliedOfferCount = computed(() => (props.appliedOffers || []).length);
 
 /**
- * Pre-computed customer lookup map for O(1) access by ID.
- * Rebuilt when allCustomers changes.
- */
-const customerMap = computed(() => {
-	const map = new Map();
-	for (const cust of allCustomers.value) {
-		map.set(cust.name, cust);
-	}
-	return map;
-});
-
-/**
- * Instant customer search results with in-memory filtering.
+ * Customer search results backed by server-side search (or bounded offline cache when offline).
  *
- * Performs zero-latency filtering on the cached customer list.
- * Searches across customer_name, mobile_no, and customer ID.
- * Returns max 20 results to keep dropdown performant.
+ * - Focused with < 2 chars: shows bounded recent/frequent/initial suggestions (top 10)
+ * - >= 2 chars: shows debounced results returned by customerSearchStore from get_customers
  *
- * @returns {Array} Filtered customer objects matching search query
+ * @returns {Array} Customer objects matching search query
  */
 const customerResults = computed(() => {
-	const searchValue = customerSearch.value.trim().toLowerCase();
+	const searchValue = customerSearch.value.trim();
 
-	// When focused with no/short search term, show frequent customers (top 5)
 	if (searchValue.length < 2) {
 		if (customerSearchFocused.value) {
-			// Get frequent customer IDs from the store
-			// const frequentIds = customerSearchStore.frequentCustomers.slice(0, 5);
-			// if (frequentIds.length > 0) {
-			// 	const frequentCustomers = [];
-			// 	for (const id of frequentIds) {
-			// 		const cust = customerMap.value.get(id);
-			// 		if (cust) frequentCustomers.push(cust);
-			// 	}
-			// 	return frequentCustomers;
-			// }
-			// If no frequent customers, show first 5 from the list
-			return allCustomers.value.slice(0, 10);
+			return customerSearchStore.filteredCustomers.slice(0, 10);
 		}
 		return [];
 	}
 
-	// Instant in-memory filter
-	return allCustomers.value
-		.filter((cust) => {
-			const name = (cust.customer_name || "").toLowerCase();
-			const mobile = (cust.mobile_no || "").toLowerCase();
-			const id = (cust.name || "").toLowerCase();
-
-			return (
-				name.includes(searchValue) ||
-				mobile.includes(searchValue) ||
-				id.includes(searchValue)
-			);
-		})
-		.slice(0, 20);
+	return customerSearchStore.searchResults.slice(0, 20);
 });
 
 /**
@@ -2174,7 +2214,13 @@ const displayDiscountAmount = computed(() => {
  * @param {Event} event - Input event from search field
  */
 function handleSearchInput(event) {
-	customerSearch.value = event.target.value;
+	const value = event.target.value;
+	customerSearch.value = value;
+	if (value.trim().length >= 2) {
+		customerSearchStore.searchCustomers(value, props.posProfile);
+	} else {
+		customerSearchStore.clearSearch();
+	}
 }
 
 // Track if customer history has been loaded this session
@@ -2245,6 +2291,7 @@ function handleKeydown(event) {
 		}
 	} else if (event.key === "Escape") {
 		customerSearch.value = "";
+		customerSearchStore.clearSearch();
 		changingCustomer.value = false;
 	}
 }
@@ -2256,10 +2303,11 @@ function handleKeydown(event) {
  * @param {Object} cust - Customer object to select
  */
 function selectCustomer(cust) {
-	// Track selection for frequent customers feature
-	customerSearchStore.trackCustomerSelection(cust.name);
+	// Track selection and keep customer in bounded recent/offline cache
+	customerSearchStore.trackCustomerSelection(cust);
 	emit("select-customer", cust);
 	customerSearch.value = "";
+	customerSearchStore.clearSearch();
 	selectedIndex.value = -1;
 	customerSearchFocused.value = false;
 	previousCustomer.value = null;
@@ -2296,6 +2344,7 @@ function createNewCustomer() {
 	const searchValue = customerSearch.value;
 	// Close dropdown immediately
 	customerSearch.value = "";
+	customerSearchStore.clearSearch();
 	customerSearchFocused.value = false;
 	// Emit event to open customer creation dialog
 	emit("create-customer", searchValue);
@@ -2347,7 +2396,9 @@ function batchExpiry(item) {
 /** Amber when the batch expires within 30 days */
 function batchExpiryClass(item) {
 	const expiry = batchExpiry(item);
-	return expiry && new Date(expiry) - Date.now() < 30 * 86400000 ? "text-amber-700 font-semibold" : "";
+	return expiry && new Date(expiry) - Date.now() < 30 * 86400000
+		? "text-amber-700 font-semibold"
+		: "";
 }
 
 /** "20% off (Fairy 3 pcs)": the discount and the offer or coupon that gave it */
@@ -2471,7 +2522,8 @@ const fnfCustomerBadge = computed(() => {
 		muted: Boolean(override),
 		title: override
 			? __("Coupon {0} applied instead of Friends & Family", [override.code || ""])
-			: pickLocalizedMessage(eligibility.customerMessage, locale.value) || __("Friends & Family customer"),
+			: pickLocalizedMessage(eligibility.customerMessage, locale.value) ||
+			  __("Friends & Family customer"),
 	};
 });
 
@@ -2530,7 +2582,11 @@ function getLineBreakdownView(item) {
 	if (!item || item.is_free_item || item._isStandaloneFreeRow) return null;
 	if (isGwpItem(item) || hasBundledSameItemFree(item)) return null;
 	const view = lineBreakdown(item);
-	if (view.discount <= 0 || view.source === LINE_SOURCE.FREE || view.source === LINE_SOURCE.NONE) {
+	if (
+		view.discount <= 0 ||
+		view.source === LINE_SOURCE.FREE ||
+		view.source === LINE_SOURCE.NONE
+	) {
 		return null;
 	}
 	return { ...view, label: lineSourceLabel(view.source) };
@@ -2569,7 +2625,12 @@ const discountBreakdownRows = computed(() => {
 		totals[LINE_SOURCE.FRIENDS_AND_FAMILY],
 		"text-pink-700"
 	);
-	push(LINE_SOURCE.PROMOTION, __("Promotion discount"), totals[LINE_SOURCE.PROMOTION], "text-red-600");
+	push(
+		LINE_SOURCE.PROMOTION,
+		__("Promotion discount"),
+		totals[LINE_SOURCE.PROMOTION],
+		"text-red-600"
+	);
 	push(LINE_SOURCE.COUPON, __("Coupon discount"), totals[LINE_SOURCE.COUPON], "text-purple-700");
 	push(LINE_SOURCE.MANUAL, __("Manual discount"), totals[LINE_SOURCE.MANUAL], "text-gray-600");
 	const header = Number.parseFloat(cartStore.additionalDiscount) || 0;
@@ -2802,6 +2863,7 @@ function handleOutsideClick(event) {
 		!customerSearchContainer.value.contains(target)
 	) {
 		customerSearch.value = "";
+		customerSearchStore.clearSearch();
 		changingCustomer.value = false;
 
 		// Restore previous customer if set and no customer selected

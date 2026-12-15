@@ -10,6 +10,8 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt
 
+from pos_next.api.security import ensure_desk_user, ensure_pos_user, is_pos_supervisor
+from pos_next.db_errors import reraise_if_lock_error
 from pos_next.integrations.registry import (
 	get_external_loyalty_balance,
 	is_external_loyalty_mode,
@@ -141,6 +143,7 @@ def process_loyalty_to_wallet(doc, method=None):
 		)
 
 	except Exception as e:
+		reraise_if_lock_error(e)
 		frappe.log_error(
 			title="Loyalty to Wallet Conversion Error",
 			message=f"Invoice: {doc.name}, Error: {e!s}\n{frappe.get_traceback()}",
@@ -157,7 +160,9 @@ def get_wallet_amount_from_payments(payments):
 
 	wallet_modes = _get_wallet_payment_modes()
 	for payment in payments:
-		mode_of_payment = payment.get("mode_of_payment") if isinstance(payment, dict) else payment.mode_of_payment
+		mode_of_payment = (
+			payment.get("mode_of_payment") if isinstance(payment, dict) else payment.mode_of_payment
+		)
 		if not mode_of_payment:
 			continue
 
@@ -222,11 +227,18 @@ def get_customer_wallet_balance(customer, company=None, exclude_invoice=None, po
 	Returns:
 		float: Available wallet balance
 	"""
+	ensure_desk_user()
+	if pos_profile:
+		ensure_pos_user(pos_profile)
+	if not customer:
+		frappe.throw(_("Customer is required"))
+	frappe.has_permission("Customer", "read", customer, throw=True)
 	if is_external_loyalty_mode(pos_profile):
 		try:
 			balance = get_external_loyalty_balance(customer)
 			return flt(balance.get("balance_iqd")) if balance else 0.0
-		except Exception:
+		except Exception as exc:
+			reraise_if_lock_error(exc)
 			frappe.log_error(frappe.get_traceback(), "Magento LP Balance Error")
 			return 0.0
 
@@ -255,7 +267,8 @@ def get_customer_wallet_balance(customer, company=None, exclude_invoice=None, po
 
 		return available_balance if available_balance > 0 else 0.0
 
-	except Exception:
+	except Exception as exc:
+		reraise_if_lock_error(exc)
 		frappe.log_error(frappe.get_traceback(), "Wallet Balance Error")
 		return 0.0
 
@@ -289,6 +302,10 @@ def get_pending_wallet_payments(customer, exclude_invoice=None):
 @frappe.whitelist()
 def get_customer_wallet(customer, company=None):
 	"""Get wallet details for a customer."""
+	ensure_desk_user()
+	if not customer:
+		frappe.throw(_("Customer is required"))
+	frappe.has_permission("Customer", "read", customer, throw=True)
 	filters = {"customer": customer}
 	if company:
 		filters["company"] = company
@@ -333,16 +350,37 @@ def create_wallet_on_customer_insert(doc, method=None):
 		return
 
 	try:
-		get_or_create_wallet(doc.name, company, pos_settings=pos_settings)
-	except Exception:
+		_get_or_create_wallet(doc.name, company, pos_settings=pos_settings)
+	except Exception as exc:
+		reraise_if_lock_error(exc)
 		frappe.log_error(frappe.get_traceback(), f"Wallet auto-create failed for {doc.name}")
 
 
 @frappe.whitelist()
 def get_or_create_wallet(customer, company, pos_settings=None, force_create=False):
 	"""Get existing wallet or create a new one."""
+	ensure_desk_user()
+	if not customer:
+		frappe.throw(_("Customer is required"))
+	frappe.has_permission("Customer", "read", customer, throw=True)
 
-	# Check if wallet exists
+	wallet = frappe.db.get_value(
+		"Wallet",
+		{"customer": customer, "company": company},
+		["name", "customer", "company", "account", "status"],
+		as_dict=True,
+	)
+	if wallet:
+		return wallet
+
+	if not is_pos_supervisor() and not frappe.has_permission("Wallet", "create"):
+		frappe.throw(_("You don't have permission to create wallets"), frappe.PermissionError)
+
+	return _get_or_create_wallet(customer, company, pos_settings=pos_settings, force_create=force_create)
+
+
+def _get_or_create_wallet(customer, company, pos_settings=None, force_create=False):
+	"""Internal helper: get existing wallet or create a new one."""
 	wallet = frappe.db.get_value(
 		"Wallet",
 		{"customer": customer, "company": company},
@@ -430,6 +468,7 @@ def get_pos_settings(pos_profile):
 @frappe.whitelist()
 def get_wallet_payment_methods(pos_profile):
 	"""Get payment methods that are wallet-enabled for a POS profile."""
+	ensure_pos_user(pos_profile)
 	payment_methods = frappe.get_all(
 		"POS Payment Method", filters={"parent": pos_profile}, fields=["mode_of_payment", "default"]
 	)
@@ -455,6 +494,12 @@ def get_wallet_info(customer, company, pos_profile=None):
 	Get comprehensive wallet information for a customer.
 	Used by POS frontend.
 	"""
+	ensure_desk_user()
+	if pos_profile:
+		ensure_pos_user(pos_profile)
+	if not customer:
+		frappe.throw(_("Customer is required"))
+	frappe.has_permission("Customer", "read", customer, throw=True)
 	result = {
 		"wallet_enabled": False,
 		"wallet_exists": False,
@@ -508,13 +553,11 @@ def get_wallet_info(customer, company, pos_profile=None):
 	if wallet:
 		result["wallet_exists"] = True
 		result["wallet_name"] = wallet.name
-		result["wallet_balance"] = get_customer_wallet_balance(
-			customer, company, pos_profile=pos_profile
-		)
+		result["wallet_balance"] = get_customer_wallet_balance(customer, company, pos_profile=pos_profile)
 	elif result["auto_create"]:
 		# Auto-create wallet for customer if enabled
 		try:
-			new_wallet = get_or_create_wallet(customer, company, pos_settings)
+			new_wallet = _get_or_create_wallet(customer, company, pos_settings)
 			if new_wallet:
 				result["wallet_exists"] = True
 				result["wallet_name"] = (
@@ -545,13 +588,16 @@ def create_manual_wallet_credit(customer, company, amount, remarks=None):
 	Returns:
 		Wallet Transaction document name
 	"""
+	ensure_desk_user()
+	frappe.has_permission("Customer", "read", customer, throw=True)
 	frappe.has_permission("Wallet Transaction", "create", throw=True)
+	frappe.has_permission("Wallet Transaction", "submit", throw=True)
 
 	if flt(amount) <= 0:
 		frappe.throw(_("Amount must be greater than zero"))
 
 	# Manual credits should be able to create wallets even when POS auto-create is disabled.
-	wallet = get_or_create_wallet(customer, company, force_create=True)
+	wallet = _get_or_create_wallet(customer, company, force_create=True)
 
 	if not wallet:
 		frappe.throw(_("Could not create wallet for customer {0}").format(customer))

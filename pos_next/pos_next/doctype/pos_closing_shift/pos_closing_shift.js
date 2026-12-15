@@ -155,6 +155,8 @@ function set_form_payments_data(data, frm) {
 	data.forEach((d) => {
 		add_to_pos_payments(d, frm);
 		add_pos_payment_to_payments(d, frm);
+		frm.doc.collected_amount =
+			flt(frm.doc.collected_amount) + get_base_value(d, "paid_amount", "base_paid_amount");
 	});
 }
 

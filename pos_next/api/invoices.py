@@ -5,6 +5,7 @@ from __future__ import unicode_literals
 
 import json
 import math
+import re
 from functools import lru_cache
 
 import frappe
@@ -22,7 +23,168 @@ from frappe.utils import (
 	round_based_on_smallest_currency_fraction,
 )
 
+from pos_next.api.pricing import enforce_server_side_pricing
+from pos_next.api.security import ensure_desk_user, ensure_pos_user, is_pos_supervisor
+from pos_next.db_errors import is_lock_error, reraise_if_lock_error
+from pos_next.diagnostics import log_lock_failure
+from pos_next.perf import StepTimer
 from pos_next.utils import log_error_without_telemetry, validate_pos_profile_access
+
+ALLOWED_RETURN_DOCTYPES = frozenset({"Sales Invoice", "POS Invoice"})
+CLIENT_REQUEST_ID_MAX_LENGTH = 100
+OFFLINE_ID_COLUMN_LENGTH = 140
+DRAFT_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]+:d\d+$")
+SYNC_LOOKUP_ATTEMPTS = 3
+REUSABLE_SYNC_STATUSES = frozenset({"Pending", "Failed"})
+
+ALLOWED_INVOICE_FIELDS = frozenset(
+	{
+		"name",
+		"doctype",
+		"pos_profile",
+		"posa_pos_opening_shift",
+		"customer",
+		"customer_name",
+		"customer_group",
+		"territory",
+		"company",
+		"branch",
+		"currency",
+		"posting_date",
+		"posting_time",
+		"set_posting_time",
+		"due_date",
+		"delivery_date",
+		"items",
+		"payments",
+		"taxes",
+		"taxes_and_charges",
+		"tax_category",
+		"sales_team",
+		"discount_amount",
+		"additional_discount_percentage",
+		"apply_discount_on",
+		"coupon_code",
+		"is_pos",
+		"update_stock",
+		"is_return",
+		"return_against",
+		"update_outstanding_for_self",
+		"receivable_account",
+		"change_amount",
+		"write_off_amount",
+		"offline_id",
+		"draft_key",
+		"idempotency_key",
+		"idempotency_doctype",
+		"client_request_id",
+		"add_to_customer_balance",
+		"is_credit_sale",
+		"redeemed_customer_credit",
+		"customer_credit_dict",
+		"authorization_token",
+		"posa_notes",
+		"remarks",
+		"selling_price_list",
+		"price_list_currency",
+		"conversion_rate",
+		"plc_conversion_rate",
+		"posa_is_printed",
+		"loyalty_points",
+		"loyalty_amount",
+		"redeem_loyalty_points",
+		"loyalty_program",
+		"loyalty_redemption_account",
+		"loyalty_redemption_cost_center",
+		"posa_offers",
+		"posa_coupons",
+		"custom_sales_person",
+		"custom_pos_referral_code",
+		"referral_code",
+		"disable_rounded_total",
+	}
+)
+
+ALLOWED_INVOICE_ITEM_FIELDS = frozenset(
+	{
+		"item_code",
+		"item_name",
+		"description",
+		"item_group",
+		"brand",
+		"image",
+		"qty",
+		"quantity",
+		"stock_qty",
+		"rate",
+		"price_list_rate",
+		"uom",
+		"stock_uom",
+		"conversion_factor",
+		"warehouse",
+		"batch_no",
+		"serial_no",
+		"use_serial_batch_fields",
+		"discount_percentage",
+		"discount_amount",
+		"discount_source",
+		"pricing_rules",
+		"pricing_rule",
+		"is_rate_manually_edited",
+		"original_rate",
+		"is_free_item",
+		"posnext_coupon_code",
+		"posnext_coupon_discount",
+		"posnext_discount_source",
+		"posnext_fnf_program",
+		"posnext_fnf_percentage",
+		"posnext_fnf_replaced_discount",
+		"sales_person",
+		"sales_invoice_item",
+		"pos_invoice_item",
+		"item_tax_template",
+		"posa_row_id",
+		"posa_offer_applied",
+		"posa_is_offer",
+		"posa_is_replace",
+		"posa_notes",
+		"grant_commission",
+		"delivery_date",
+		"idx",
+		"child_docname",
+	}
+)
+
+ALLOWED_INVOICE_PAYMENT_FIELDS = frozenset(
+	{
+		"mode_of_payment",
+		"amount",
+		"base_amount",
+		"type",
+		"default",
+	}
+)
+
+ALLOWED_SALES_TEAM_FIELDS = frozenset(
+	{
+		"sales_person",
+		"allocated_percentage",
+		"commission_rate",
+	}
+)
+
+ALLOWED_INVOICE_TAX_FIELDS = frozenset(
+	{
+		"charge_type",
+		"account_head",
+		"description",
+		"rate",
+		"tax_amount",
+		"included_in_print_rate",
+		"cost_center",
+		"row_id",
+	}
+)
 
 # ==========================================
 # Constants for field names (avoid typos and enable refactoring)
@@ -1290,25 +1452,62 @@ def _check_free_rows(
 
 
 def _strip_server_managed_fields(payload):
-	"""Remove fields that are derived server-side and should not be replayed."""
+	"""Validate doctype and filter invoice payload to allowlisted fields only."""
 	if not isinstance(payload, dict):
 		return payload
 
-	cleaned = dict(payload)
+	payload_doctype = payload.get("doctype")
+	if payload_doctype and payload_doctype not in POS_DOCUMENT_DOCTYPES:
+		frappe.throw(
+			_("Only Sales Invoice or Sales Order documents are allowed"),
+			frappe.PermissionError,
+		)
+
+	cleaned = {
+		k: v
+		for k, v in payload.items()
+		if k in ALLOWED_INVOICE_FIELDS or k.startswith("posnext_fnf_")
+	}
+	cleaned["doctype"] = payload_doctype or DOCTYPE_SALES_INVOICE
 	# One-time offers used by this sale are stamped by the server only (Ruling 110).
 	cleaned.pop("pos_applied_one_time_rules", None)
 	# Packed Items are regenerated from Product Bundle definitions during save.
-	# Accepting client-side packed rows can reintroduce duplicates on re-save.
 	cleaned.pop("packed_items", None)
-	# A client margin lets ERPNext compute a paid row down to 0 (taxes_and_totals
-	# calculate_margin); the POS never sends one.
+
 	if isinstance(cleaned.get("items"), list):
 		cleaned["items"] = [
-			{key: value for key, value in row.items() if key not in CLIENT_ROW_MARGIN_FIELDS}
+			{
+				k: v
+				for k, v in row.items()
+				if (k in ALLOWED_INVOICE_ITEM_FIELDS or k.startswith("posnext_fnf_"))
+				and k not in CLIENT_ROW_MARGIN_FIELDS
+			}
 			if isinstance(row, dict)
 			else row
 			for row in cleaned["items"]
 		]
+
+	if isinstance(cleaned.get("payments"), list):
+		cleaned["payments"] = [
+			{k: v for k, v in row.items() if k in ALLOWED_INVOICE_PAYMENT_FIELDS}
+			for row in cleaned["payments"]
+			if isinstance(row, dict)
+		]
+
+	if isinstance(cleaned.get("sales_team"), list):
+		cleaned["sales_team"] = [
+			{k: v for k, v in row.items() if k in ALLOWED_SALES_TEAM_FIELDS}
+			for row in cleaned["sales_team"]
+			if isinstance(row, dict)
+		]
+
+	if isinstance(cleaned.get("taxes"), list):
+		cleaned["taxes"] = [
+			{k: v for k, v in row.items() if k in ALLOWED_INVOICE_TAX_FIELDS}
+			for row in cleaned["taxes"]
+			if isinstance(row, dict)
+		]
+
 	return cleaned
 
 
@@ -2308,6 +2507,267 @@ def _check_header_discount(
 	_refuse(problem, UNEXPLAINED_DISCOUNT_LOG_TITLE)
 
 
+def _ensure_invoice_draft_access(
+	invoice_name: str,
+	pos_profile: str | None = None,
+	for_update: bool = False,
+	non_draft_exc: type[Exception] | None = None,
+	doctype: str = DOCTYPE_SALES_INVOICE,
+):
+	"""Load an existing draft POS document and verify caller ownership/supervisor and profile access."""
+	current_user = ensure_desk_user()
+	invoice_doc = (
+		frappe.get_doc(doctype, invoice_name, for_update=True)
+		if for_update
+		else frappe.get_doc(doctype, invoice_name)
+	)
+
+	if invoice_doc.docstatus != 0:
+		if non_draft_exc is None:
+			frappe.throw(
+				_("Only draft invoices can be modified or submitted here"),
+				frappe.PermissionError,
+			)
+		target_profile = invoice_doc.get("pos_profile") or pos_profile
+		ensure_pos_user(target_profile, current_user)
+		if invoice_doc.owner != current_user and not is_pos_supervisor(current_user):
+			frappe.throw(
+				_("You can only modify or submit your own draft invoices"),
+				frappe.PermissionError,
+			)
+		frappe.throw(
+			_("Invoice {0} was already submitted").format(invoice_name),
+			exc=non_draft_exc,
+			title="DRAFT_NOT_OPEN",
+		)
+
+	target_profile = invoice_doc.get("pos_profile") or pos_profile
+	ensure_pos_user(target_profile, current_user)
+
+	if (
+		pos_profile
+		and invoice_doc.get("pos_profile")
+		and pos_profile != invoice_doc.pos_profile
+		and not is_pos_supervisor(current_user)
+	):
+		frappe.throw(
+			_("Cannot move a draft invoice to a different POS Profile"),
+			frappe.PermissionError,
+		)
+
+	if invoice_doc.owner != current_user and not is_pos_supervisor(current_user):
+		frappe.throw(
+			_("You can only modify or submit your own draft invoices"),
+			frappe.PermissionError,
+		)
+
+	return invoice_doc
+
+
+def _ensure_opening_shift_for_invoice(opening_shift_name: str | None, pos_profile: str | None) -> None:
+	"""Ensure an attached POS Opening Shift belongs to the caller (or supervisor) and POS Profile."""
+	if not opening_shift_name:
+		return
+
+	current_user = ensure_desk_user()
+	shift = frappe.db.get_value(
+		"POS Opening Shift",
+		opening_shift_name,
+		["user", "pos_profile", "status", "docstatus"],
+		as_dict=True,
+	)
+	if not shift:
+		return
+
+	if shift.user != current_user and not is_pos_supervisor(current_user):
+		frappe.throw(
+			_("You cannot attach an invoice to another user's shift"),
+			frappe.PermissionError,
+		)
+
+	if pos_profile and shift.pos_profile and shift.pos_profile != pos_profile:
+		frappe.throw(
+			_("POS Opening Shift does not match POS Profile"),
+			frappe.ValidationError,
+		)
+
+
+def _clean_client_request_id(value) -> str | None:
+	"""Return a usable idempotency key from the client, or None."""
+	if not isinstance(value, str):
+		return None
+	value = value.strip()
+	if not value:
+		return None
+	if len(value) > CLIENT_REQUEST_ID_MAX_LENGTH:
+		frappe.throw(
+			_("The checkout key is longer than {0} characters.").format(CLIENT_REQUEST_ID_MAX_LENGTH),
+			exc=frappe.ValidationError,
+			title="INVALID_REQUEST_KEY",
+		)
+	return value
+
+
+def _clean_draft_key(value) -> str | None:
+	"""Return a usable draft-stage key from the client, or None when there is none."""
+	if not isinstance(value, str) or not value.strip():
+		return None
+	value = value.strip()
+	if len(value) > OFFLINE_ID_COLUMN_LENGTH or not DRAFT_KEY_PATTERN.match(value):
+		frappe.throw(
+			_("The draft key is not valid."),
+			exc=frappe.ValidationError,
+			title="INVALID_REQUEST_KEY",
+		)
+	return value
+
+
+def _json_arg(value):
+	"""A parameter that arrives as a JSON string, or already parsed; None when it is empty."""
+	if isinstance(value, str):
+		return json.loads(value) if value.strip() else None
+	return value
+
+
+def _draft_summary(invoice_doc) -> dict:
+	return {
+		"name": invoice_doc.name,
+		"doctype": invoice_doc.doctype,
+		"docstatus": invoice_doc.docstatus,
+		"total": invoice_doc.total,
+		"net_total": invoice_doc.net_total,
+		"grand_total": invoice_doc.grand_total,
+		"paid_amount": invoice_doc.get("paid_amount") or 0,
+		"outstanding_amount": invoice_doc.get("outstanding_amount") or 0,
+	}
+
+
+def _rows_by_parent(child_doctype: str, parents: list[str], fields: list[str]) -> dict[str, list[dict]]:
+	"""The child rows of these Sales Invoices, grouped by invoice, in one query."""
+	rows = frappe.get_list(
+		child_doctype,
+		parent_doctype="Sales Invoice",
+		filters={"parent": ["in", parents]},
+		fields=["parent", *fields],
+		order_by="parent, idx",
+		limit_page_length=0,
+	)
+	grouped: dict[str, list[dict]] = {}
+	for row in rows:
+		grouped.setdefault(row.pop("parent"), []).append(row)
+	return grouped
+
+
+def _build_item_tax_map(taxes: list) -> dict:
+	"""Build item_code -> tax_amount map from taxes child table."""
+	from collections import defaultdict
+
+	tax_map = defaultdict(float)
+
+	for tax_row in taxes:
+		try:
+			details = _parse_item_wise_tax_detail(tax_row.get("item_wise_tax_detail"))
+			for item_code, (_, tax_amount) in details.items():
+				tax_map[item_code] += abs(flt(tax_amount))
+		except (json.JSONDecodeError, TypeError, ValueError, KeyError):
+			continue
+
+	return dict(tax_map)
+
+
+def validate_manual_rate_edit(item, pos_profile=None, pos_settings_cache=None):
+	"""Validate manually edited item rates against POS Settings business rules."""
+	is_manual_edit = cint(item.get(FIELD_IS_RATE_MANUALLY_EDITED) or 0)
+
+	if not is_manual_edit:
+		return {"valid": True}
+
+	item_code = item.get(FIELD_ITEM_CODE)
+	item_rate = flt(item.get(FIELD_RATE) or 0)
+	original_rate = flt(item.get(FIELD_ORIGINAL_RATE) or item.get(FIELD_PRICE_LIST_RATE) or 0)
+
+	if item_rate <= 0:
+		return {"valid": False, "message": _("Rate for item {0} must be greater than zero").format(item_code)}
+
+	if not pos_profile:
+		return {
+			"valid": False,
+			"message": _("POS Profile is required to validate rate edit for item {0}").format(item_code),
+		}
+
+	pos_settings = pos_settings_cache
+	if pos_settings is None:
+		pos_settings = frappe.db.get_value(
+			DOCTYPE_POS_SETTINGS,
+			{"pos_profile": pos_profile},
+			[FIELD_ALLOW_USER_TO_EDIT_RATE, FIELD_MAX_DISCOUNT_ALLOWED],
+			as_dict=True,
+		)
+
+	if not pos_settings:
+		return {
+			"valid": False,
+			"message": _("POS Settings not found for profile {0}. Cannot validate rate edit.").format(
+				pos_profile
+			),
+		}
+
+	if not cint(pos_settings.get(FIELD_ALLOW_USER_TO_EDIT_RATE)):
+		return {"valid": False, "message": _("Rate editing is not allowed for this POS Profile")}
+
+	max_discount = flt(pos_settings.get(FIELD_MAX_DISCOUNT_ALLOWED) or 0)
+	if max_discount > 0 and original_rate > 0 and item_rate < original_rate:
+		discount_pct = round(((original_rate - item_rate) / original_rate) * 100, 2)
+		if discount_pct > max_discount:
+			return {
+				"valid": False,
+				"message": _(
+					"Rate reduction for item {0} is {1}% which exceeds the maximum allowed discount of {2}%"
+				).format(item_code, discount_pct, max_discount),
+			}
+
+	return {"valid": True}
+
+
+def _net_change_from_payments(payments_data, change_amount, base_change_amount=0.0, change_account=None):
+	"""Subtract tendered change_amount from the matching payment row.
+
+	ERPNext stores the raw tendered cash amount (including change given back)
+	on Sales Invoice Payment.amount. Netting change_amount here ensures return
+	refund pre-fills default to the actual collected amount rather than tendered cash.
+	"""
+	change = flt(change_amount)
+	if not payments_data or change <= 0:
+		return payments_data
+
+	base_change = flt(base_change_amount) or change
+	target_idx = None
+
+	if change_account:
+		for idx, row in enumerate(payments_data):
+			if row.get("account") == change_account and flt(row.get("amount")) > 0:
+				target_idx = idx
+				break
+
+	if target_idx is None:
+		for idx, row in enumerate(payments_data):
+			mop = (row.get("mode_of_payment") or "").lower()
+			if "cash" in mop and flt(row.get("amount")) > 0:
+				target_idx = idx
+				break
+
+	if target_idx is None and len(payments_data) == 1 and flt(payments_data[0].get("amount")) > 0:
+		target_idx = 0
+
+	if target_idx is not None:
+		row = payments_data[target_idx]
+		row["amount"] = max(0.0, flt(row.get("amount")) - change)
+		if "base_amount" in row:
+			row["base_amount"] = max(0.0, flt(row.get("base_amount")) - base_change)
+
+	return payments_data
+
+
 def _validate_invoice_profile(payload):
 	"""The caller must be allowed to use the payload's POS Profile (required).
 
@@ -2317,16 +2777,22 @@ def _validate_invoice_profile(payload):
 	Profile. "Missing" and "not yours" share one message, so a caller cannot
 	probe which names exist.
 	"""
+	current_user = ensure_desk_user()
 	if not isinstance(payload, dict):
 		frappe.throw(_("Invalid invoice format"), frappe.PermissionError)
-	pos_profile = payload.get("pos_profile")
-	if not isinstance(pos_profile, str):
-		pos_profile = None
-	validate_pos_profile_access(pos_profile, frappe.PermissionError)
 
 	doctype = payload.get("doctype") or DOCTYPE_SALES_INVOICE
 	if doctype not in POS_DOCUMENT_DOCTYPES:
 		frappe.throw(_("Invalid invoice format"), frappe.PermissionError)
+
+	pos_profile = payload.get("pos_profile")
+	if not isinstance(pos_profile, str):
+		pos_profile = None
+	if not pos_profile:
+		frappe.throw(_("POS Profile is required."), frappe.PermissionError)
+	ensure_pos_user(pos_profile, current_user)
+	validate_pos_profile_access(pos_profile, frappe.PermissionError)
+
 	name = payload.get("name")
 	if name is None or name == "":
 		return
@@ -2338,9 +2804,10 @@ def _validate_invoice_profile(payload):
 		stored = frappe.db.get_value(doctype, name, ["name", "pos_profile"], as_dict=True)
 	else:
 		stored = frappe.db.get_value(doctype, name, ["name"], as_dict=True)
-	if stored and not stored.get("pos_profile") and frappe.has_permission("POS Profile", "write"):
+	stored_profile = stored.get("pos_profile") if isinstance(stored, dict) else stored
+	if stored and not stored_profile and frappe.has_permission("POS Profile", "write"):
 		return
-	if not stored or stored.get("pos_profile") != pos_profile:
+	if not stored or stored_profile != pos_profile:
 		frappe.throw(_("This document cannot be changed from this POS Profile."), frappe.PermissionError)
 
 
@@ -2911,6 +3378,7 @@ def validate_cart_items(items, pos_profile=None):
 	Returns a list of item dicts where requested quantity exceeds availability.
 	This can be used on the front-end for pre-submission checks.
 	"""
+	ensure_desk_user()
 	if isinstance(items, str):
 		items = json.loads(items)
 
@@ -2951,11 +3419,21 @@ def validate_return_items(original_invoice_name, return_items, doctype="Sales In
 	"""Ensure that return items do not exceed the quantity from the original invoice.
 	Also validates return time frame based on POS Settings.
 
-	Every return row must link to its original row (``sales_invoice_item`` /
-	``pos_invoice_item``) and must not be refunded above that row's rate.
+	A plain read, for the screen to check a return before it is made. The check that guards the
+	return being saved is ``_validate_return_items(..., lock=True)``.
+	"""
+	ensure_desk_user()
+	if doctype not in ALLOWED_RETURN_DOCTYPES:
+		frappe.throw(_("Invalid invoice doctype"), frappe.PermissionError)
+	frappe.has_permission(doctype, "read", original_invoice_name, throw=True)
+	return _validate_return_items(original_invoice_name, return_items, doctype)
 
-	Uses query builder for parameterized queries. Fetches invoice details, original
-	item quantities, and already-returned quantities in 3 queries total.
+
+def _validate_return_items(original_invoice_name, return_items, doctype="Sales Invoice", lock=False):
+	"""Validate return item quantities, row links, rates, and return validity period.
+
+	When ``lock=True``, takes a ``FOR UPDATE`` row lock on the original invoice so concurrent
+	returns against the same invoice serialize cleanly.
 	"""
 	from frappe.query_builder.functions import Abs, Sum
 	from frappe.utils import date_diff, getdate
@@ -2969,11 +3447,14 @@ def validate_return_items(original_invoice_name, return_items, doctype="Sales In
 
 	# Fetch invoice pos_profile, posting_date and currency for validation
 	si = frappe.qb.DocType(doctype)
-	invoice_data = (
+	query = (
 		frappe.qb.from_(si)
 		.select(si.pos_profile, si.posting_date, si.currency)
 		.where(si.name == original_invoice_name)
-	).run(as_dict=True)
+	)
+	if lock:
+		query = query.for_update()
+	invoice_data = query.run(as_dict=True)
 
 	if not invoice_data:
 		return {"valid": False, "message": _("Invoice {0} not found").format(original_invoice_name)}
@@ -3229,13 +3710,14 @@ def _mirror_return_free_rows(invoice_doc):
 
 
 def _validate_return_rows(invoice_doc):
-	"""Throw unless every row of a return against an invoice passes ``validate_return_items``."""
+	"""Throw unless every row of a return against an invoice passes ``_validate_return_items``."""
 	if not invoice_doc.get("return_against"):
 		return
-	validation = validate_return_items(
+	validation = _validate_return_items(
 		invoice_doc.return_against,
 		[d.as_dict() for d in invoice_doc.items],
 		doctype=invoice_doc.doctype,
+		lock=True,
 	)
 	if not validation.get("valid"):
 		frappe.throw(validation.get("message"))
@@ -3287,15 +3769,14 @@ def _update_invoice(data: str | dict, offline_sync: bool = False, submitting: bo
 		# Create or update invoice
 		paid_draft_free, stored_sources, paid_draft_rates, paid_draft_header = {}, set(), {}, None
 		paid_draft_rows = []
+		_ensure_opening_shift_for_invoice(data.get("posa_pos_opening_shift"), pos_profile)
 		if data.get("name"):
-			invoice_doc = frappe.get_doc(doctype, data.get("name"))
-			if invoice_doc.docstatus == 1:
-				# First, before any check (stock among them): the POS reads this as "already
-				# submitted" and closes the cart as sold (F6, Ruling 138).
-				frappe.throw(
-					_("Invoice {0} was already submitted").format(invoice_doc.name),
-					frappe.DocstatusTransitionError,
-				)
+			invoice_doc = _ensure_invoice_draft_access(
+				data.get("name"),
+				pos_profile=pos_profile,
+				non_draft_exc=frappe.DocstatusTransitionError,
+				doctype=doctype,
+			)
 			paid_draft_free = _paid_draft_free_qty(invoice_doc)
 			stored_sources = _stored_line_sources(invoice_doc)
 			paid_draft_rates = _paid_draft_rates(invoice_doc)
@@ -3686,6 +4167,12 @@ def _reuse_sync_record(sync_record_name):
 	"""Reset an existing sync record to Pending status for retry."""
 	# Locking read: the row may be newer than this transaction's snapshot.
 	sync_doc = frappe.get_doc("Offline Invoice Sync", sync_record_name, for_update=True)
+	if sync_doc.status not in REUSABLE_SYNC_STATUSES:
+		frappe.throw(
+			_("This checkout was cancelled and can no longer be completed. Start a new sale."),
+			exc=frappe.ValidationError,
+			title="SYNC_CANCELLED",
+		)
 	sync_doc.status = "Pending"
 	sync_doc.synced_at = None
 	sync_doc.flags.ignore_permissions = True
@@ -3853,12 +4340,7 @@ def _complete_offline_sync(sync_record_name, invoice_name, strict=False):
 	"""
 	Mark an offline sync record as completed after successful invoice submission.
 
-	Args:
-	    sync_record_name: Name of the Offline Invoice Sync record
-	    invoice_name: Name of the submitted Sales Invoice
-	    strict: raise instead of logging. An online submit key (D-19) left Pending would
-	        let a retry after the pending timeout make a second sale, so its submit fails
-	        (and keeps nothing) when the record cannot be completed.
+	Any failure propagates so the whole request rolls back with the invoice.
 	"""
 	if not sync_record_name:
 		return
@@ -3871,18 +4353,14 @@ def _complete_offline_sync(sync_record_name, invoice_name, strict=False):
 		)
 		return
 
-	try:
-		sync_doc = frappe.get_doc("Offline Invoice Sync", sync_record_name)
-		sync_doc.sales_invoice = invoice_name
-		sync_doc.status = "Synced"
-		sync_doc.synced_at = frappe.utils.now_datetime()
-		sync_doc.flags.ignore_permissions = True
-		sync_doc.save()
-	except Exception as error:
-		frappe.log_error(
-			title="Offline Sync Completion Error",
-			message=f"Failed to complete sync record {sync_record_name} for invoice {invoice_name}: {error!s}",
-		)
+	sync_doc = frappe.get_doc("Offline Invoice Sync", sync_record_name)
+	sync_doc.sales_invoice = invoice_name
+	sync_doc.status = "Synced"
+	sync_doc.synced_at = frappe.utils.now_datetime()
+	# Internal checkout bookkeeping, not data the caller asked for: any cashier may leave this trace
+	sync_doc.flags.ignore_permissions = True
+	sync_doc.flags.ignore_links = True
+	sync_doc.save()
 
 
 def _cleanup_failed_sync(sync_record_name):
@@ -3984,8 +4462,11 @@ def check_offline_invoice_synced(offline_id):
 	    offline_id: The unique offline ID to check
 
 	Returns:
-	    dict with 'synced' (bool) and 'sales_invoice' (str or None)
+	    dict with 'synced' (bool) and 'sales_invoice' (str or None). When the
+	    invoice is submitted and readable by the caller, also 'invoice': its
+	    totals, in the same shape submit_invoice returns.
 	"""
+	ensure_desk_user()
 	from pos_next.pos_next.doctype.offline_invoice_sync.offline_invoice_sync import (
 		OfflineInvoiceSync,
 	)
@@ -4007,7 +4488,39 @@ def check_offline_invoice_synced(offline_id):
 	# Additionally verify the sales invoice (an order key's Sales Order) still exists and is submitted
 	if result.get("synced") and result.get("sales_invoice"):
 		for doctype in _key_doctypes(offline_id):
-			if frappe.db.get_value(doctype, result["sales_invoice"], "docstatus") == 1:  # Submitted
+			if doctype == DOCTYPE_SALES_INVOICE:
+				invoice_row = frappe.db.get_value(
+					doctype,
+					result["sales_invoice"],
+					[
+						"docstatus",
+						"pos_profile",
+						"grand_total",
+						"total",
+						"net_total",
+						"outstanding_amount",
+						"paid_amount",
+						"change_amount",
+					],
+					as_dict=True,
+				)
+				if invoice_row and invoice_row.pos_profile:
+					ensure_pos_user(invoice_row.pos_profile)
+				if invoice_row and invoice_row.docstatus == 1:
+					if frappe.has_permission(doctype, "read", doc=result["sales_invoice"]):
+						result["invoice"] = {
+							"name": result["sales_invoice"],
+							"status": invoice_row.docstatus,
+							"grand_total": invoice_row.grand_total,
+							"total": invoice_row.total,
+							"net_total": invoice_row.net_total,
+							"outstanding_amount": invoice_row.outstanding_amount,
+							"paid_amount": invoice_row.paid_amount,
+							"change_amount": invoice_row.change_amount,
+							"client_request_id": offline_id,
+						}
+					return result
+			elif frappe.db.get_value(doctype, result["sales_invoice"], "docstatus") == 1:
 				return result
 
 		# Invoice was deleted or not submitted, clear the sync record
@@ -4102,6 +4615,7 @@ def _rollback_submit() -> None:
 @frappe.whitelist()
 def submit_invoice(invoice: str | dict | None = None, data: str | dict | None = None) -> dict:
 	"""Submit the invoice (Step 2)."""
+	ensure_desk_user()
 	# Handle different calling conventions
 	if invoice is None:
 		if data:
@@ -4161,15 +4675,19 @@ def submit_invoice(invoice: str | dict | None = None, data: str | dict | None = 
 	# update to "synced" after successful submission.
 	# ========================================================================
 	offline_id = invoice.get("offline_id") or data.get("offline_id")
+	client_request_id = _clean_client_request_id(data.get("client_request_id") or invoice.get("client_request_id"))
 	# An online submit is reserved by its client key the same way (D-19): a retry after a
 	# lost response returns the invoice the first request made. The key never makes the
 	# submit an offline sync: ``offline_sync`` and ``pos_offline_sync`` read offline_id only.
 	# An offline sale queued after a lost response carries the same key (Ruling 139): the
 	# key is reserved first, so the sync returns the online invoice instead of a second.
 	submit_key = _online_submit_key(invoice, data, doctype)
+	if not submit_key and not offline_id and client_request_id:
+		submit_key = client_request_id
 	key_doctype = _key_doctype(submit_key) if submit_key else doctype
 	invoice.pop("idempotency_key", None)
 	invoice.pop("idempotency_doctype", None)
+	invoice.pop("client_request_id", None)
 	sync_record_name = None
 	key_record_name = None
 
@@ -4237,7 +4755,11 @@ def submit_invoice(invoice: str | dict | None = None, data: str | dict | None = 
 			# No stored draft held anything: this call made it (Ruling 130).
 			invoice_doc.flags.pos_paid_draft_rows = []
 		else:
-			invoice_doc = frappe.get_doc(doctype, invoice_name)
+			invoice_doc = _ensure_invoice_draft_access(
+				invoice_name,
+				pos_profile=pos_profile,
+				doctype=doctype,
+			)
 			invoice_doc.flags.pos_next_api = True
 			existing_customer = invoice_doc.customer
 			paid_draft_free = _paid_draft_free_qty(invoice_doc)
@@ -4556,12 +5078,17 @@ def submit_invoice(invoice: str | dict | None = None, data: str | dict | None = 
 			"change_amount": getattr(invoice_doc, "change_amount", 0),
 		}
 
-		# Include offline_id in response for client-side tracking
+		# Include offline_id / client_request_id in response for client-side tracking
 		if offline_id:
 			result["offline_id"] = offline_id
+		if client_request_id:
+			result["client_request_id"] = client_request_id
 
 		return result
 
+	except frappe.PermissionError:
+		_rollback_submit()
+		raise
 	except Exception:
 		traceback = frappe.get_traceback()
 		_rollback_submit()
@@ -4582,190 +5109,101 @@ def submit_invoice(invoice: str | dict | None = None, data: str | dict | None = 
 
 
 @frappe.whitelist()
-def get_invoice(invoice_name):
-	"""
-	Get a single invoice with all details for POS.
-
-	Args:
-		invoice_name: Sales Invoice name
-
-	Returns:
-		Complete invoice document with items and payments
-	"""
+def get_invoice(invoice_name: str):
+	"""A Sales Invoice with its items and payments, for the POS."""
+	ensure_desk_user()
 	if not invoice_name:
 		frappe.throw(_("Invoice name is required"))
-
-	if not frappe.db.exists("Sales Invoice", invoice_name):
-		frappe.throw(_("Invoice {0} does not exist").format(invoice_name))
-
-	# Check permissions
-	if not frappe.has_permission("Sales Invoice", "read", invoice_name):
-		frappe.throw(_("You don't have permission to view this invoice"))
-
-	# Get invoice document
 	invoice = frappe.get_doc("Sales Invoice", invoice_name)
-
+	invoice.check_permission("read")
 	return invoice.as_dict()
 
 
 @frappe.whitelist()
 def get_invoices(
 	pos_profile: str,
-	search=None,
+	search: str | None = None,
 	limit: int = 20,
-	offset=0,
-	from_date=None,
-	to_date=None,
-	include_items=False,
-	docstatus=None,
+	offset: int = 0,
+	from_date: str | None = None,
+	to_date: str | None = None,
+	include_items: bool = False,
+	docstatus: int | list[int] | None = None,
 	start: int = 0,
-) -> list:
-	"""
-	Get paginated, server-side filtered list of invoices for a POS Profile.
+) -> list[dict]:
+	"""A page of the POS invoices of a POS Profile, newest first, each with its payments and items.
 
-	Args:
-		pos_profile: POS Profile name
-		search: Optional search term matched against invoice name or customer_name
-		limit: Page size (default 20)
-		offset: Number of records to skip for pagination (default 0)
-		from_date: Optional start date filter (YYYY-MM-DD)
-		to_date: Optional end date filter (YYYY-MM-DD)
-		limit: Maximum number of invoices to return (default 100)
-		start: Offset for pagination (default 0)
-
-	Returns:
-		List of invoice dicts with basic fields (no per-invoice item loading)
+	``search`` matches the invoice name, customer or customer name. ``docstatus`` is one status or a list
+	(default: everything but cancelled). ``limit`` is kept between 1 and 100. What the caller may see is
+	decided by their Sales Invoice permissions.
 	"""
+	ensure_desk_user()
 	if not pos_profile:
 		frappe.throw(_("POS Profile is required"))
+	ensure_pos_user(pos_profile)
 
-	limit = cint(limit) or 100
-	start = cint(start) or 0
-
-	# Permission check
-	has_access = frappe.db.exists("POS Profile User", {"parent": pos_profile, "user": frappe.session.user})
-	if not has_access and not frappe.has_permission("Sales Invoice", "read"):
-		frappe.throw(_("You don't have access to this POS Profile"))
-
-	# Clamp page size securely: minimum 1, maximum 100
-	limit = max(1, min(cint(limit) or 20, 100))
-	offset = max(0, cint(offset) or 0)
-
-	# Build WHERE conditions and params
-	conditions = [
-		"pos_profile = %(pos_profile)s",
-		"is_pos = 1",
-	]
-	params = {"pos_profile": pos_profile, "limit": limit, "offset": offset}
-
-	if docstatus is not None:
-		if isinstance(docstatus, (list, tuple)):
-			docstatus_list = [cint(d) for d in docstatus]
-			conditions.append(f"docstatus IN ({','.join(map(str, docstatus_list))})")
-		else:
-			conditions.append("docstatus = %(docstatus)s")
-			params["docstatus"] = cint(docstatus)
+	filters = [["pos_profile", "=", pos_profile], ["is_pos", "=", 1]]
+	if docstatus is None:
+		filters.append(["docstatus", "<", 2])
 	else:
-		conditions.append("docstatus < 2")
-
-	if search:
-		conditions.append(
-			"(name LIKE %(search)s OR customer_name LIKE %(search)s OR customer LIKE %(search)s)"
+		filters.append(
+			[
+				"docstatus",
+				"in",
+				[cint(d) for d in docstatus] if isinstance(docstatus, (list, tuple)) else [cint(docstatus)],
+			]
 		)
-		params["search"] = f"%{cstr(search)}%"
-
 	if from_date:
-		conditions.append("posting_date >= %(from_date)s")
-		params["from_date"] = from_date
-
+		filters.append(["posting_date", ">=", from_date])
 	if to_date:
-		conditions.append("posting_date <= %(to_date)s")
-		params["to_date"] = to_date
+		filters.append(["posting_date", "<=", to_date])
 
-	where_clause = " AND ".join(conditions)
-	params["limit"] = limit
-	params["offset"] = offset
+	or_filters = None
+	if search:
+		pattern = f"%{cstr(search)}%"
+		or_filters = [
+			["name", "like", pattern],
+			["customer_name", "like", pattern],
+			["customer", "like", pattern],
+		]
 
-	invoices = frappe.db.sql(
-		f"""
-		SELECT
-			name,
-			customer,
-			customer_name,
-			posting_date,
-			posting_time,
-			grand_total,
-			paid_amount,
-			outstanding_amount,
-			status,
-			docstatus,
-			is_return,
-			return_against
-		FROM
-			`tabSales Invoice`
-		WHERE
-			{where_clause}
-		ORDER BY
-			posting_date DESC,
-			posting_time DESC
-		LIMIT %(limit)s
-		OFFSET %(offset)s
-	""",
-		params,
-		as_dict=True,
+	page_limit = max(1, min(cint(limit) or 20, 100))
+	page_offset = max(0, cint(offset) or cint(start) or 0)
+
+	invoices = frappe.get_list(
+		"Sales Invoice",
+		filters=filters,
+		or_filters=or_filters,
+		fields=[
+			"name",
+			"customer",
+			"customer_name",
+			"posting_date",
+			"posting_time",
+			"grand_total",
+			"paid_amount",
+			"outstanding_amount",
+			"status",
+			"docstatus",
+			"is_return",
+			"return_against",
+		],
+		order_by="posting_date desc, posting_time desc",
+		limit_page_length=page_limit,
+		limit_start=page_offset,
 	)
 
 	invoice_names = [invoice.name for invoice in invoices]
-	payments_by_invoice = {}
 	if invoice_names:
-		payments = frappe.db.sql(
-			"""
-			SELECT
-				parent,
-				mode_of_payment,
-				amount
-			FROM
-				`tabSales Invoice Payment`
-			WHERE
-				parent IN %(invoice_names)s
-			ORDER BY
-				parent,
-				idx
-		""",
-			{"invoice_names": tuple(invoice_names)},
-			as_dict=True,
+		payments_by_invoice = _rows_by_parent(
+			"Sales Invoice Payment", invoice_names, ["mode_of_payment", "amount"]
 		)
-
-		for payment in payments:
-			payments_by_invoice.setdefault(payment.parent, []).append(
-				{
-					"mode_of_payment": payment.mode_of_payment,
-					"amount": payment.amount,
-				}
-			)
-
-	# Load items for each invoice for filtering purposes
-	for invoice in invoices:
-		invoice.payments = payments_by_invoice.get(invoice.name, [])
-		items = frappe.db.sql(
-			"""
-			SELECT
-				item_code,
-				item_name,
-				qty,
-				rate,
-				amount
-			FROM
-				`tabSales Invoice Item`
-			WHERE
-				parent = %(invoice_name)s
-			ORDER BY
-				idx
-		""",
-			{"invoice_name": invoice.name},
-			as_dict=True,
+		items_by_invoice = _rows_by_parent(
+			"Sales Invoice Item", invoice_names, ["item_code", "item_name", "qty", "rate", "amount"]
 		)
-		invoice.items = items
+		for invoice in invoices:
+			invoice.payments = payments_by_invoice.get(invoice.name, [])
+			invoice.items = items_by_invoice.get(invoice.name, [])
 
 	return invoices
 
@@ -4778,25 +5216,51 @@ def get_invoices(
 @frappe.whitelist()
 def get_draft_invoices(pos_opening_shift, doctype="Sales Invoice"):
 	"""Get all draft invoices for a POS opening shift."""
+	current_user = ensure_desk_user()
+	if doctype not in POS_DOCUMENT_DOCTYPES:
+		frappe.throw(_("Only Sales Invoice or Sales Order drafts are supported"), frappe.PermissionError)
+
+	if not pos_opening_shift:
+		frappe.throw(_("POS Opening Shift is required"), frappe.ValidationError)
+
+	shift = frappe.db.get_value(
+		"POS Opening Shift",
+		pos_opening_shift,
+		["user", "pos_profile"],
+		as_dict=True,
+	)
+	if not shift:
+		frappe.throw(_("POS Opening Shift {0} not found").format(pos_opening_shift))
+
+	if shift.user != current_user and not is_pos_supervisor(current_user):
+		frappe.throw(
+			_("You are not authorized to view drafts for this shift"),
+			frappe.PermissionError,
+		)
+
+	ensure_pos_user(shift.pos_profile, current_user)
+
 	filters = {
 		"docstatus": 0,
+		"is_pos": 1,
 	}
 
-	# Add pos_opening_shift filter if the field exists
-	if frappe.db.has_column(doctype, "pos_opening_shift"):
+	if frappe.db.has_column(doctype, "posa_pos_opening_shift"):
+		filters["posa_pos_opening_shift"] = pos_opening_shift
+	elif frappe.db.has_column(doctype, "pos_opening_shift"):
 		filters["pos_opening_shift"] = pos_opening_shift
 
-	# Performance: Get all invoice names first
-	invoices_list = frappe.get_list(
+	if not is_pos_supervisor(current_user):
+		filters["owner"] = current_user
+
+	invoices_list = frappe.get_all(
 		doctype,
 		filters=filters,
 		fields=["name"],
-		limit_page_length=0,
+		limit_page_length=100,
 		order_by="modified desc",
 	)
 
-	# Performance: Batch load all documents at once using get_cached_doc
-	# This leverages Frappe's internal caching and is faster than individual queries
 	data = []
 	for invoice in invoices_list:
 		data.append(frappe.get_cached_doc(doctype, invoice["name"]))
@@ -4807,63 +5271,34 @@ def get_draft_invoices(pos_opening_shift, doctype="Sales Invoice"):
 @frappe.whitelist()
 def delete_invoice(invoice):
 	"""Delete draft invoice."""
-	doctype = "Sales Invoice"
+	current_user = ensure_desk_user()
+	doctype = DOCTYPE_SALES_INVOICE
 
 	if not frappe.db.exists(doctype, invoice):
 		frappe.throw(_("Invoice {0} does not exist").format(invoice))
 
+	inv_info = frappe.db.get_value(
+		doctype,
+		invoice,
+		["docstatus", "owner", "pos_profile", "is_pos"],
+		as_dict=True,
+	)
+
 	# Check if it's a draft
-	if frappe.db.get_value(doctype, invoice, "docstatus") != 0:
+	if inv_info.docstatus != 0:
 		frappe.throw(_("Cannot delete submitted invoice {0}").format(invoice))
+
+	if not cint(inv_info.is_pos) and not is_pos_supervisor(current_user):
+		frappe.throw(_("Only POS draft invoices can be deleted here"), frappe.PermissionError)
+
+	if inv_info.pos_profile:
+		ensure_pos_user(inv_info.pos_profile, current_user)
+
+	if inv_info.owner != current_user and not is_pos_supervisor(current_user):
+		frappe.throw(_("You can only delete your own draft invoices"), frappe.PermissionError)
 
 	frappe.delete_doc(doctype, invoice, force=1)
 	return _("Invoice {0} Deleted").format(invoice)
-
-
-@frappe.whitelist()
-def cleanup_old_drafts(pos_profile=None, max_age_hours=48):
-	"""
-	Clean up old draft invoices to prevent stock reservation issues.
-	Deletes drafts older than max_age_hours (default 24 hours).
-	"""
-	from datetime import datetime, timedelta
-
-	doctype = "Sales Invoice"
-	cutoff_time = datetime.now() - timedelta(hours=int(max_age_hours))
-
-	filters = {
-		"docstatus": 0,  # Draft only
-		"is_pos": 1,  # Only POS Sales Invoices
-		"modified": ["<", cutoff_time.strftime("%Y-%m-%d %H:%M:%S")],
-	}
-
-	# Optionally filter by POS profile
-	if pos_profile:
-		filters["pos_profile"] = pos_profile
-
-	# Get old drafts
-	old_drafts = frappe.get_all(
-		doctype,
-		filters=filters,
-		fields=["name", "modified"],
-		limit_page_length=100,  # Safety limit
-	)
-
-	deleted_count = 0
-	for draft in old_drafts:
-		try:
-			frappe.delete_doc(doctype, draft["name"], force=True, ignore_permissions=True)
-			deleted_count += 1
-		except Exception as e:
-			frappe.log_error(
-				f"Failed to delete draft {draft['name']}: {e!s}",
-				"Draft Cleanup Error",
-			)
-
-	return {
-		"deleted": deleted_count,
-		"message": f"Cleaned up {deleted_count} old draft invoices",
-	}
 
 
 # ==========================================
@@ -4926,7 +5361,13 @@ def get_returnable_invoices(limit=50, pos_profile=None):
 	1. Fetch recent POS invoices (fast indexed query, no JOINs)
 	2. Filter out fully-returned ones via _filter_fully_returned
 	"""
+	ensure_desk_user()
+	if pos_profile:
+		ensure_pos_user(pos_profile)
+	frappe.has_permission("Sales Invoice", "read", throw=True)
 	from frappe.utils import add_days, today
+
+	safe_limit = min(max(cint(limit) or 50, 1), 100)
 
 	# Check return validity days from POS Settings
 	return_validity_days = 0
@@ -4938,7 +5379,7 @@ def get_returnable_invoices(limit=50, pos_profile=None):
 	si = frappe.qb.DocType("Sales Invoice")
 
 	# Over-fetch to compensate for fully-returned invoices removed in step 2
-	fetch_limit = cint(limit) * 2
+	fetch_limit = safe_limit * 2
 
 	# Step 1: fetch candidates (lightweight, no JOINs)
 	query = (
@@ -4968,7 +5409,7 @@ def get_returnable_invoices(limit=50, pos_profile=None):
 	candidates = query.run(as_dict=True)
 
 	# Step 2: filter out fully-returned invoices, then trim to requested limit
-	return _filter_fully_returned(candidates)[: cint(limit)]
+	return _filter_fully_returned(candidates)[:safe_limit]
 
 
 @frappe.whitelist()
@@ -4987,6 +5428,10 @@ def search_invoice_by_number(search_term, pos_profile=None):
 	Returns:
 	    List of matching invoices with return availability info (max 10 results)
 	"""
+	ensure_desk_user()
+	if pos_profile:
+		ensure_pos_user(pos_profile)
+	frappe.has_permission("Sales Invoice", "read", throw=True)
 	if not search_term or len(search_term) < 3:
 		return []
 
@@ -5032,6 +5477,8 @@ def check_invoice_return_validity(invoice_name):
 	- error_type: 'not_found' or 'return_period_expired' if invalid
 	- Additional context (invoice_date, days_since, allowed_days) for expired returns
 	"""
+	ensure_desk_user()
+	frappe.has_permission("Sales Invoice", "read", invoice_name, throw=True)
 	from frappe.utils import date_diff, formatdate, getdate
 
 	# Fetch only the fields needed for validation
@@ -5072,88 +5519,6 @@ def check_invoice_return_validity(invoice_name):
 				}
 
 	return {"valid": True}
-
-
-@frappe.whitelist()
-def get_invoice_for_return(invoice_name):
-	"""Get invoice with return tracking - calculates remaining qty for each item.
-	Also validates return validity period based on POS Settings.
-
-	Returns the full invoice document with each item's qty adjusted to show
-	only the remaining returnable quantity (original qty minus already returned).
-	"""
-	from frappe.query_builder.functions import Abs, Coalesce, Sum
-	from frappe.utils import date_diff, getdate
-
-	# Validate invoice exists and get fields needed for return period check
-	si = frappe.qb.DocType("Sales Invoice")
-	invoice_check = (
-		frappe.qb.from_(si).select(si.pos_profile, si.posting_date).where(si.name == invoice_name)
-	).run(as_dict=True)
-
-	if not invoice_check:
-		frappe.throw(_("Invoice {0} does not exist").format(invoice_name))
-
-	invoice_info = invoice_check[0]
-
-	# Check return validity period from POS Settings
-	if invoice_info.pos_profile:
-		return_validity_days = cint(
-			frappe.db.get_value(
-				"POS Settings", {"pos_profile": invoice_info.pos_profile}, "return_validity_days"
-			)
-			or 0
-		)
-
-		if return_validity_days > 0:
-			days_since_invoice = date_diff(getdate(nowdate()), getdate(invoice_info.posting_date))
-			if days_since_invoice > return_validity_days:
-				frappe.throw(
-					_(
-						"Return period has expired. Invoice {0} was created {1} days ago. "
-						"Returns are only allowed within {2} days of purchase."
-					).format(invoice_name, days_since_invoice, return_validity_days)
-				)
-
-	# Aggregate quantities already returned from previous return invoices.
-	# Uses COALESCE to match by sales_invoice_item (row ID) first, then item_code as fallback.
-	ret_si = frappe.qb.DocType("Sales Invoice")
-	ret_item = frappe.qb.DocType("Sales Invoice Item")
-
-	returned_qty_results = (
-		frappe.qb.from_(ret_si)
-		.inner_join(ret_item)
-		.on(ret_item.parent == ret_si.name)
-		.select(
-			Coalesce(ret_item.sales_invoice_item, ret_item.item_code).as_("key_field"),
-			Sum(Abs(ret_item.qty)).as_("returned_qty"),
-		)
-		.where((ret_si.return_against == invoice_name) & (ret_si.docstatus == 1) & (ret_si.is_return == 1))
-		.groupby(Coalesce(ret_item.sales_invoice_item, ret_item.item_code))
-	).run(as_dict=True)
-
-	returned_qty = {row["key_field"]: flt(row["returned_qty"]) for row in returned_qty_results}
-
-	# Get the full invoice document (needed for complete response)
-	invoice = frappe.get_doc("Sales Invoice", invoice_name)
-	invoice_dict = invoice.as_dict()
-
-	# Calculate remaining quantities
-	updated_items = []
-	for item in invoice_dict.get("items", []):
-		# Check how much has been returned using the item's name (row ID)
-		already_returned = returned_qty.get(item.name, 0)
-		remaining_qty = flt(item.qty) - already_returned
-
-		if remaining_qty > 0:
-			item_copy = item.copy()
-			item_copy["original_qty"] = item.qty
-			item_copy["qty"] = remaining_qty
-			item_copy["already_returned"] = already_returned
-			updated_items.append(item_copy)
-
-	invoice_dict["items"] = updated_items
-	return invoice_dict
 
 
 def _parse_item_wise_tax_detail(raw_detail):
@@ -5347,6 +5712,10 @@ def prepare_return_invoice(invoice_name, pos_opening_shift=None):
 	        - _original_invoice: Reference data from original invoice (payments, amounts)
 	        - Each item includes original_qty, already_returned, and remaining_qty
 	"""
+	ensure_desk_user()
+	frappe.has_permission("Sales Invoice", "read", invoice_name, throw=True)
+	if pos_opening_shift:
+		_ensure_opening_shift_for_invoice(pos_opening_shift, None)
 	from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_return
 	from frappe.query_builder.functions import Abs, Coalesce, Sum
 	from frappe.utils import date_diff, getdate
@@ -6102,231 +6471,6 @@ def _apply_return_taxes(invoice_doc):
 		if row.get("charge_type") == "Actual":
 			row["tax_amount"] = -abs(flt(row.get("tax_amount")))
 		invoice_doc.append("taxes", row)
-
-
-@frappe.whitelist()
-def search_invoices_for_return(
-	invoice_name=None,
-	company=None,
-	customer_name=None,
-	customer_id=None,
-	mobile_no=None,
-	from_date=None,
-	to_date=None,
-	min_amount=None,
-	max_amount=None,
-	page=1,
-	doctype="Sales Invoice",
-):
-	"""Search for invoices that can be returned with pagination.
-
-	Supports filtering by:
-	- invoice_name: Partial match on invoice number
-	- company: Exact match
-	- customer_name, customer_id, mobile_no: Partial match (OR condition)
-	- from_date, to_date: Date range
-	- min_amount, max_amount: Amount range
-
-	Returns invoices with their items adjusted to show remaining returnable quantities.
-	"""
-	from frappe.query_builder.functions import Abs, Count, Sum
-
-	page = cint(page) or 1
-	page_length = 100
-	start = (page - 1) * page_length
-
-	# Build main invoice query
-	si = frappe.qb.DocType(doctype)
-
-	# Start building the query
-	query = (
-		frappe.qb.from_(si)
-		.select(si.name, si.customer, si.customer_name, si.posting_date, si.grand_total, si.status)
-		.where((si.docstatus == 1) & (si.is_return == 0))
-		.orderby(si.posting_date, order=frappe.qb.desc)
-		.orderby(si.name, order=frappe.qb.desc)
-		.limit(page_length)
-		.offset(start)
-	)
-
-	# Add company filter
-	if company:
-		query = query.where(si.company == company)
-
-	# Add invoice name filter
-	if invoice_name:
-		query = query.where(si.name.like(f"%{invoice_name}%"))
-
-	# Add date range filters
-	if from_date and to_date:
-		query = query.where(si.posting_date.between(from_date, to_date))
-	elif from_date:
-		query = query.where(si.posting_date >= from_date)
-	elif to_date:
-		query = query.where(si.posting_date <= to_date)
-
-	# Add amount filters
-	if min_amount and max_amount:
-		query = query.where(si.grand_total.between(float(min_amount), float(max_amount)))
-	elif min_amount:
-		query = query.where(si.grand_total >= float(min_amount))
-	elif max_amount:
-		query = query.where(si.grand_total <= float(max_amount))
-
-	# Search customers matching any of the provided criteria (OR logic)
-	if customer_name or customer_id or mobile_no:
-		cust = frappe.qb.DocType("Customer")
-		cust_query = frappe.qb.from_(cust).select(cust.name).limit(100)
-
-		# Build OR conditions for customer search
-		cust_conditions = []
-		if customer_name:
-			cust_conditions.append(cust.customer_name.like(f"%{customer_name}%"))
-		if customer_id:
-			cust_conditions.append(cust.name.like(f"%{customer_id}%"))
-		if mobile_no:
-			cust_conditions.append(cust.mobile_no.like(f"%{mobile_no}%"))
-
-		# Combine with OR
-		if cust_conditions:
-			combined_condition = cust_conditions[0]
-			for cond in cust_conditions[1:]:
-				combined_condition = combined_condition | cond
-			cust_query = cust_query.where(combined_condition)
-
-		customers = cust_query.run(as_dict=True)
-		customer_ids = [c.name for c in customers]
-
-		if customer_ids:
-			query = query.where(si.customer.isin(customer_ids))
-		else:
-			return {"invoices": [], "has_more": False}
-
-	# Execute main query
-	invoices_list = query.run(as_dict=True)
-
-	if not invoices_list:
-		return {"invoices": [], "has_more": False}
-
-	invoice_names = [inv["name"] for inv in invoices_list]
-
-	# Count total matching invoices for pagination
-	count_query = (
-		frappe.qb.from_(si)
-		.select(Count(si.name).as_("total"))
-		.where((si.docstatus == 1) & (si.is_return == 0))
-	)
-
-	# Re-apply the same filters for count
-	if company:
-		count_query = count_query.where(si.company == company)
-	if invoice_name:
-		count_query = count_query.where(si.name.like(f"%{invoice_name}%"))
-	if from_date and to_date:
-		count_query = count_query.where(si.posting_date.between(from_date, to_date))
-	elif from_date:
-		count_query = count_query.where(si.posting_date >= from_date)
-	elif to_date:
-		count_query = count_query.where(si.posting_date <= to_date)
-	if min_amount and max_amount:
-		count_query = count_query.where(si.grand_total.between(float(min_amount), float(max_amount)))
-	elif min_amount:
-		count_query = count_query.where(si.grand_total >= float(min_amount))
-	elif max_amount:
-		count_query = count_query.where(si.grand_total <= float(max_amount))
-	if customer_name or customer_id or mobile_no:
-		if customer_ids:
-			count_query = count_query.where(si.customer.isin(customer_ids))
-
-	count_result = count_query.run(as_dict=True)
-	total_count = count_result[0].total if count_result else 0
-
-	# Batch fetch returned quantities for all invoices in current page
-	ret_si = frappe.qb.DocType(doctype)
-	ret_item = frappe.qb.DocType(f"{doctype} Item")
-
-	returned_qty_results = (
-		frappe.qb.from_(ret_si)
-		.inner_join(ret_item)
-		.on(ret_item.parent == ret_si.name)
-		.select(
-			ret_si.return_against.as_("invoice_name"),
-			ret_item.item_code,
-			Sum(Abs(ret_item.qty)).as_("returned_qty"),
-		)
-		.where(
-			(ret_si.return_against.isin(invoice_names)) & (ret_si.docstatus == 1) & (ret_si.is_return == 1)
-		)
-		.groupby(ret_si.return_against, ret_item.item_code)
-	).run(as_dict=True)
-
-	# Build a map of invoice_name -> {item_code: returned_qty}
-	returned_qty_map = {}
-	for row in returned_qty_results:
-		inv_name = row["invoice_name"]
-		if inv_name not in returned_qty_map:
-			returned_qty_map[inv_name] = {}
-		returned_qty_map[inv_name][row["item_code"]] = flt(row["returned_qty"])
-
-	# Batch fetch all items for invoices in current page
-	si_item = frappe.qb.DocType(f"{doctype} Item")
-	all_items = (
-		frappe.qb.from_(si_item)
-		.select(
-			si_item.parent,
-			si_item.name,
-			si_item.item_code,
-			si_item.item_name,
-			si_item.qty,
-			si_item.rate,
-			si_item.amount,
-			si_item.stock_qty,
-			si_item.uom,
-			si_item.warehouse,
-		)
-		.where(si_item.parent.isin(invoice_names))
-		.orderby(si_item.idx)
-	).run(as_dict=True)
-
-	# Group items by parent invoice
-	items_by_invoice = {}
-	for item in all_items:
-		parent = item["parent"]
-		if parent not in items_by_invoice:
-			items_by_invoice[parent] = []
-		items_by_invoice[parent].append(item)
-
-	# Process and return results
-	data = []
-	for invoice in invoices_list:
-		inv_name = invoice["name"]
-		returned_qty = returned_qty_map.get(inv_name, {})
-		items = items_by_invoice.get(inv_name, [])
-
-		# Calculate remaining quantities
-		filtered_items = []
-		for item in items:
-			already_returned = returned_qty.get(item["item_code"], 0)
-			remaining_qty = flt(item["qty"]) - already_returned
-
-			if remaining_qty > 0:
-				new_item = item.copy()
-				new_item["qty"] = remaining_qty
-				new_item["amount"] = remaining_qty * flt(item["rate"])
-				if item.get("stock_qty") and item.get("qty"):
-					new_item["stock_qty"] = flt(item["stock_qty"]) / flt(item["qty"]) * remaining_qty
-				filtered_items.append(frappe._dict(new_item))
-
-		# Only include invoices with returnable items
-		if filtered_items or not returned_qty:
-			invoice_data = frappe._dict(invoice)
-			invoice_data["items"] = filtered_items if filtered_items else items
-			data.append(invoice_data)
-
-	# Check if there are more results
-	has_more = (start + page_length) < total_count
-
-	return {"invoices": data, "has_more": has_more}
 
 
 # ==========================================
@@ -7199,6 +7343,10 @@ def apply_offers(invoice_data, selected_offers=None):
 	                When provided, results are filtered to only include these rules.
 	                ERPNext handles all conflict resolution based on priority.
 	"""
+	ensure_desk_user()
+	parsed_invoice = json.loads(invoice_data or "{}") if isinstance(invoice_data, str) else (invoice_data or {})
+	if isinstance(parsed_invoice, dict) and parsed_invoice.get("pos_profile"):
+		ensure_pos_user(parsed_invoice.get("pos_profile"))
 	return _apply_offers(invoice_data, selected_offers)
 
 

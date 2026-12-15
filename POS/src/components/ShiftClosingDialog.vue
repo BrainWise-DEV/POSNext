@@ -56,7 +56,7 @@
 									{{ __("Duration") }}
 								</div>
 								<div class="text-base md:text-lg font-semibold text-gray-900">
-									{{ getShiftDuration() }}
+									{{ shiftDuration }}
 								</div>
 							</div>
 						</div>
@@ -355,7 +355,7 @@
 									>
 										<span>{{ invoice.customer }}</span>
 										<span class="text-gray-500">{{
-											formatTime(invoice.posting_date)
+											formatTime(invoice.posting_time || invoice.creation)
 										}}</span>
 									</div>
 								</div>
@@ -461,7 +461,7 @@
 											<td
 												class="text-start px-6 py-4 whitespace-nowrap text-sm text-gray-500"
 											>
-												{{ formatTime(invoice.posting_date) }}
+												{{ formatTime(invoice.posting_time || invoice.creation) }}
 											</td>
 											<td class="text-start px-6 py-4 whitespace-nowrap">
 												<span
@@ -514,19 +514,18 @@
 						v-if="hasExpenses"
 						class="bg-white border border-gray-200 rounded-lg overflow-hidden shadow-sm"
 					>
-						<div class="px-3 py-3 md:px-6 md:py-4 border-b border-gray-200 bg-amber-50">
+						<div
+							class="px-3 py-3 md:px-6 md:py-4 border-b border-gray-200 bg-amber-50"
+						>
 							<h3 class="text-sm md:text-lg font-semibold text-gray-900 text-start">
 								{{ __("POS Expenses") }}
 							</h3>
 							<p class="text-xs md:text-sm text-gray-600 text-start">
 								{{
-									__(
-										"{0} expenses totaling {1}",
-										[
-											closingData.expenses_count,
-											formatCurrency(closingData.expenses_total),
-										]
-									)
+									__("{0} expenses totaling {1}", [
+										closingData.expenses_count,
+										formatCurrency(closingData.expenses_total),
+									])
 								}}
 							</p>
 						</div>
@@ -750,10 +749,9 @@
 													class="text-xs md:text-sm text-amber-700 text-start"
 												>
 													{{
-														__(
-															"Expenses: -{0}",
-															[formatCurrency(payment.expense_amount)],
-														)
+														__("Expenses: -{0}", [
+															formatCurrency(payment.expense_amount),
+														])
 													}}
 												</p>
 											</div>
@@ -1211,6 +1209,7 @@ import { useToast } from "../composables/useToast";
 import { usePOSSettingsStore } from "../stores/posSettings";
 import { usePOSShiftStore } from "../stores/posShift";
 import { eodPrintFailureMessage, printEODReport } from "../utils/printEod";
+import { computeShiftDurationMs } from "../utils/shiftDuration";
 import { closingShiftPayload, openDraftsNotice } from "../utils/shiftGuards";
 import TranslatedHTML from "./common/TranslatedHTML.vue";
 
@@ -1264,6 +1263,12 @@ watch(open, async (isOpen) => {
 			showIdleWarning.value = true;
 		}, 60_000);
 
+		// Clear any stale closing data from a previous shift before reloading
+		closingData.value = null;
+		showInvoiceDetails.value = false;
+		showSuccessReport.value = false;
+		errorMessage.value = "";
+
 		// Refresh POS settings to get latest hideExpectedAmount value
 		await posSettingsStore.reloadSettings();
 		loadClosingData();
@@ -1275,6 +1280,10 @@ watch(open, async (isOpen) => {
 			clearTimeout(_idleWarningTimer);
 			_idleWarningTimer = null;
 		}
+		closingData.value = null;
+		showInvoiceDetails.value = false;
+		showSuccessReport.value = false;
+		errorMessage.value = "";
 		eodPrintFailed.value = null;
 	}
 });
@@ -1469,7 +1478,7 @@ const netCashImpact = computed(() => {
 	if (!closingData.value) return 0;
 	// ?? keeps sales_total=0; || would fall back to grand_total and double-count returns
 	const sales = Number.parseFloat(
-		closingData.value.sales_total ?? closingData.value.grand_total ?? 0,
+		closingData.value.sales_total ?? closingData.value.grand_total ?? 0
 	);
 	const returns = Number.parseFloat(closingData.value.returns_total || 0);
 	const expenses = Number.parseFloat(closingData.value.expenses_total || 0);
@@ -1505,10 +1514,19 @@ function sumTransactions(field) {
 	return rows.reduce((sum, r) => sum + Number(r[field] || 0), 0);
 }
 
-// Money actually taken during the shift.
+// Money actually taken during the shift (invoice payments + standalone shift Payment Entries).
 const collectedAmount = computed(() => {
 	if (!closingData.value) return 0;
-	return Number(closingData.value.collected_amount ?? sumTransactions("collected_amount"));
+	if (closingData.value.collected_amount !== undefined && closingData.value.collected_amount !== null) {
+		return Number(closingData.value.collected_amount);
+	}
+	const paymentEntriesTotal = Array.isArray(closingData.value.pos_payments)
+		? closingData.value.pos_payments.reduce(
+				(sum, p) => sum + Number(p.paid_amount || 0),
+				0
+			)
+		: 0;
+	return sumTransactions("collected_amount") + paymentEntriesTotal;
 });
 
 // Invoiced value still owed by customers (credit and partially-paid sales).
@@ -1543,13 +1561,9 @@ function getSalesForPayment(payment) {
 	);
 }
 
-function getShiftDuration() {
-	if (!closingData.value || !closingData.value.period_start_date) return __("N/A");
-
-	// Use the same timezone-safe approach as the header timer
-	const { _initialElapsedMs, _receivedAt } = shiftState.value;
-	const diff = _initialElapsedMs + (Date.now() - (_receivedAt || Date.now()));
-	if (diff < 0) return __("N/A");
+const shiftDuration = computed(() => {
+	const diff = computeShiftDurationMs(closingData.value, shiftState.value);
+	if (diff === null || diff < 0) return __("N/A");
 
 	const days = Math.floor(diff / (1000 * 60 * 60 * 24));
 	const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
@@ -1563,7 +1577,7 @@ function getShiftDuration() {
 		return __("{0}h {1}m", [hours, minutes]);
 	}
 	return __("{0}m", [minutes]);
-}
+});
 
 function getPaymentIcon(method) {
 	const methodLower = method.toLowerCase();

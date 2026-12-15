@@ -204,7 +204,7 @@
   },
   {
    "default": "0",
-   "description": "Maximum discount percentage (enforced in UI)",
+   "description": "Maximum manual discount percentage allowed (0 = unlimited)",
    "fieldname": "max_discount_allowed",
    "fieldtype": "Float",
    "label": "Max Discount Percentage Allowed",

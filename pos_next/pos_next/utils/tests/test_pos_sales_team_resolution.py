@@ -14,6 +14,7 @@ from __future__ import annotations
 import inspect
 import unittest
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 import frappe
@@ -425,12 +426,14 @@ class TestGetSalesPersons(unittest.TestCase):
 		with (
 			patch.object(frappe, "db", db),
 			patch.object(frappe, "session", SimpleNamespace(user="cashier@example.com")),
+			patch.object(pos_profile_api, "ensure_pos_user", return_value="cashier@example.com") as ensure_pos_user,
 			patch.object(frappe, "get_all", return_value=rows) as get_list,
 			patch.object(spc, "get_sales_person_commission_maps", side_effect=AssertionError),
 		):
 			# Bypass the whitelist type-validation wrapper (needs a request context)
 			result = inspect.unwrap(pos_profile_api.get_sales_persons)("POS-1")
 
+		ensure_pos_user.assert_called_once_with("POS-1")
 		get_list.assert_called_once()
 		self.assertEqual(result, rows)
 		for key in ("item_commissions", "item_group_commissions", "brand_commissions"):
@@ -451,7 +454,7 @@ def _returned(item_code, row, qty):
 
 
 class TestCheckReturnQuantities(unittest.TestCase):
-	ORIGINAL = [_orig("r1", "A", 2), _orig("r2", "A", 3), _orig("r3", "B", 1)]
+	ORIGINAL: ClassVar[list] = [_orig("r1", "A", 2), _orig("r2", "A", 3), _orig("r3", "B", 1)]
 
 	def check(self, return_items, returned=()):
 		return invoices._check_return_quantities("SI-1", self.ORIGINAL, list(returned), return_items)
@@ -575,35 +578,31 @@ class TestEnsureInvoiceCustomer(unittest.TestCase):
 		source = inspect.getsource(invoices._update_invoice)
 		auto_create = source.index("Failed to create customer")
 		self.assertLess(auto_create, source.index("_ensure_invoice_customer(invoice_doc, pos_profile)"))
-		self.assertLess(auto_create, source.index("_validate_customer_for_receivable_payments(invoice_doc)"))
-		self.assertLess(auto_create, source.index("_validate_payment_account_not_debit_to(invoice_doc)"))
 
 
 class TestItemCustomerDimension(unittest.TestCase):
+	"""CustomSalesInvoice._stamp_customer_on_items: runs from validate for POS invoices."""
+
 	def _doc(self, **kwargs):
-		kwargs.setdefault("doctype", "Sales Invoice")
-		kwargs.setdefault("is_pos", 1)
 		kwargs.setdefault("customer", "C-NEW")
 		kwargs.setdefault("items", [Row(customer="C-OLD"), Row(customer=None)])
 		return FakeDoc(**kwargs)
 
+	def _stamp(self, doc, has_customer_field=True):
+		from pos_next.overrides.sales_invoice import CustomSalesInvoice
+
+		meta = MagicMock(has_field=lambda f: has_customer_field)
+		with patch.object(frappe, "get_meta", return_value=meta):
+			CustomSalesInvoice._stamp_customer_on_items(doc)
+
 	def test_overwrites_stale_row_customer(self):
 		doc = self._doc()
-		with patch.object(frappe, "get_meta", return_value=MagicMock(has_field=lambda f: True)):
-			invoices._apply_pos_item_accounting_dimensions(doc)
+		self._stamp(doc)
 		self.assertEqual([r.customer for r in doc.items], ["C-NEW", "C-NEW"])
-
-	def test_non_pos_invoice_untouched(self):
-		doc = self._doc(is_pos=0)
-		with patch.object(frappe, "get_meta") as meta:
-			invoices._apply_pos_item_accounting_dimensions(doc)
-		meta.assert_not_called()
-		self.assertEqual(doc.items[0].customer, "C-OLD")
 
 	def test_missing_item_customer_field_untouched(self):
 		doc = self._doc()
-		with patch.object(frappe, "get_meta", return_value=MagicMock(has_field=lambda f: False)):
-			invoices._apply_pos_item_accounting_dimensions(doc)
+		self._stamp(doc, has_customer_field=False)
 		self.assertEqual(doc.items[0].customer, "C-OLD")
 
 

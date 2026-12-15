@@ -58,15 +58,13 @@
 					</button>
 				</div>
 				<p
-					v-if="!loading && allCustomers.length > 0"
+					v-if="!isBusy && customers.length > 0"
 					class="text-start text-xs text-gray-500 mt-0"
 				>
 					<span v-if="showingRecent" class="text-blue-600 font-medium"
 						>⭐ {{ __("Recent & Frequent") }}</span
 					>
-					<span v-else>{{
-						__("{0} of {1} customers", [customers.length, allCustomers.length])
-					}}</span>
+					<span v-else>{{ __("{0} customers found", [customers.length]) }}</span>
 					<span v-if="customers.length > 0" class="text-gray-400 ms-1">{{
 						__("• Use ↑↓ to navigate, Enter to select")
 					}}</span>
@@ -86,36 +84,11 @@
 
 				<!-- Customers List - Optimized rendering -->
 				<div class="max-h-96 overflow-y-auto" style="will-change: scroll-position">
-					<div v-if="loading" class="text-center py-8">
+					<div v-if="isBusy" class="text-center py-8">
 						<div
 							class="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-500 mx-auto"
 						></div>
 						<p class="mt-2 text-sm text-gray-500">{{ __("Loading customers...") }}</p>
-					</div>
-
-					<div
-						v-else-if="allCustomers.length === 0 && !loading"
-						class="text-center py-8"
-					>
-						<svg
-							class="mx-auto h-12 w-12 text-gray-400"
-							fill="none"
-							stroke="currentColor"
-							viewBox="0 0 24 24"
-						>
-							<path
-								stroke-linecap="round"
-								stroke-linejoin="round"
-								stroke-width="2"
-								d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"
-							/>
-						</svg>
-						<p class="mt-2 text-sm text-gray-500">
-							{{ __("No customers available") }}
-						</p>
-						<p class="text-xs text-gray-400 mt-1">
-							{{ __("Create your first customer to get started") }}
-						</p>
 					</div>
 
 					<div
@@ -140,6 +113,31 @@
 						</p>
 						<p class="text-xs text-gray-500 mt-1">
 							{{ __("Try a different search term or create a new customer") }}
+						</p>
+					</div>
+
+					<div
+						v-else-if="customers.length === 0"
+						class="text-center py-8"
+					>
+						<svg
+							class="mx-auto h-12 w-12 text-gray-400"
+							fill="none"
+							stroke="currentColor"
+							viewBox="0 0 24 24"
+						>
+							<path
+								stroke-linecap="round"
+								stroke-linejoin="round"
+								stroke-width="2"
+								d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"
+							/>
+						</svg>
+						<p class="mt-2 text-sm text-gray-500">
+							{{ __("No customers available") }}
+						</p>
+						<p class="text-xs text-gray-400 mt-1">
+							{{ __("Create your first customer to get started") }}
 						</p>
 					</div>
 
@@ -236,7 +234,7 @@ const emit = defineEmits(["update:modelValue", "customer-selected"]);
 
 // Use Pinia store
 const customerStore = useCustomerSearchStore();
-const { filteredCustomers, loading, selectedIndex, searchTerm, allCustomers, recommendations } =
+const { filteredCustomers, loading, searching, selectedIndex, searchTerm, recommendations } =
 	storeToRefs(customerStore);
 
 // Local state
@@ -249,23 +247,23 @@ const show = computed({
 
 // Alias for template compatibility
 const customers = computed(() => filteredCustomers.value);
+const isBusy = computed(() => loading.value || searching.value);
 
 // Show recent customers label
 const showingRecent = computed(() => !searchTerm.value && customers.value.length > 0);
 
-// Load customers when dialog opens
+// Load bounded initial suggestions when dialog opens
 watch(show, (newVal) => {
 	if (newVal) {
 		customerStore.clearSearch();
-		// loadAllCustomers will skip if already loaded (unless forceReload=true)
 		customerStore.loadAllCustomers(props.posProfile);
 	}
 });
 
-// Handle search input with instant reactivity
+// Handle search input with debounced server-side lookup
 function handleSearchInput(event) {
 	const value = event.target.value;
-	customerStore.setSearchTerm(value);
+	customerStore.setSearchTerm(value, props.posProfile);
 }
 
 // Keyboard navigation
@@ -300,8 +298,8 @@ onMounted(() => {
 });
 
 function selectCustomer(customer) {
-	// Track selection for recommendations
-	customerStore.trackCustomerSelection(customer.name);
+	// Track selection and keep customer in bounded recent/offline cache
+	customerStore.trackCustomerSelection(customer);
 
 	emit("customer-selected", customer);
 	show.value = false;

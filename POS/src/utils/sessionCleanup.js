@@ -1,5 +1,7 @@
 import { clearAllDrafts } from "@/utils/draftManager";
 import { clearAllOfflineReceiptPayloads } from "@/utils/offline/offlineReceiptCache";
+import { offlineWorker } from "@/utils/offline/workerClient";
+import { useCustomerSearchStore } from "@/stores/customerSearch";
 import { usePOSCartStore } from "@/stores/posCart";
 import { usePOSUIStore } from "@/stores/posUI";
 import { useSessionLock } from "@/composables/useSessionLock";
@@ -39,6 +41,8 @@ export async function cleanupUserSession() {
 	// 2. Clear Pinia stores
 	const cartStore = usePOSCartStore();
 	const uiStore = usePOSUIStore();
+	const customerSearchStore = useCustomerSearchStore();
+	customerSearchStore.reset();
 	// The next cashier starts without the last unanswered submit's key (Ruling 141).
 	cartStore.dropPendingSubmit();
 	// Clears the cart and forgets its saved copy, so the next user never sees it (D-4)
@@ -64,10 +68,20 @@ export async function cleanupUserSession() {
 		_receivedAt: 0,
 	};
 
-	// 4. Clear draft invoices from IndexedDB
+	// 4. Clear draft invoices and cached customer PII from IndexedDB
 	try {
 		await clearAllDrafts();
 	} catch (error) {
 		console.error("Failed to clear draft invoices:", error);
+	}
+	try {
+		await offlineWorker.clearCustomersCache?.();
+	} catch (error) {
+		try {
+			const { clearCustomersCache } = await import("@/utils/offline/items");
+			await clearCustomersCache();
+		} catch (fallbackError) {
+			console.error("Failed to clear customer cache:", error, fallbackError);
+		}
 	}
 }

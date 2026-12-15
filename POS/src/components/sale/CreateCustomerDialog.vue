@@ -1,9 +1,5 @@
 <template>
-	<Dialog
-		v-model="show"
-		:key="dialogKey"
-		:options="dialogOptions"
-	>
+	<Dialog v-model="show" :key="dialogKey" :options="dialogOptions">
 		<template #body-content>
 			<div
 				class="-mx-4 overflow-y-auto overscroll-contain px-4 pb-1 sm:-mx-6 sm:px-6"
@@ -711,7 +707,9 @@ const currentVerification = computed(
 const verificationVerified = computed(() =>
 	Boolean(Number(currentVerification.value.custom_email_verified))
 );
-const verificationVerifiedEmail = computed(() => currentVerification.value.custom_verified_email || "");
+const verificationVerifiedEmail = computed(
+	() => currentVerification.value.custom_verified_email || ""
+);
 
 const requiresSplitCustomerName = computed(() => Boolean(posSettingsStore.requireSplitName));
 
@@ -1089,13 +1087,17 @@ const createCustomerResource = createResource({
 		}
 		// Offer "Verify email now" when enabled (or the new customer is an F&F
 		// member, who needs a verified email), online and a real email was entered
-		const realEmail = hasRealEmail(data.email_id || customerData.value.email_id) && !isOffline();
+		const realEmail =
+			hasRealEmail(data.email_id || customerData.value.email_id) && !isOffline();
 		const offerVerification =
 			realEmail &&
 			(posSettingsStore.customerEmailVerificationEnabled ||
 				(await fetchFnfMembership(data.name, props.posProfile)));
 		if (offerVerification) {
-			createdCustomer.value = { ...data, email_id: data.email_id || customerData.value.email_id };
+			createdCustomer.value = {
+				...data,
+				email_id: data.email_id || customerData.value.email_id,
+			};
 			return;
 		}
 		emit("customer-created", data);
@@ -1125,7 +1127,7 @@ const updateCustomerResource = createResource({
 			? {
 					custom_first_name: customerData.value.custom_first_name || "",
 					custom_last_name: customerData.value.custom_last_name || "",
-				}
+			  }
 			: {}),
 		pos_profile: props.posProfile,
 	}),
@@ -1229,7 +1231,10 @@ const customerLocationResource = createResource({
 
 const customerDetailsResource = createResource({
 	url: "pos_next.api.customers.get_customer_details",
-	makeParams: () => ({ customer: editingCustomerName.value }),
+	makeParams: () => ({
+		customer: editingCustomerName.value,
+		pos_profile: props.posProfile,
+	}),
 	auto: false,
 	onSuccess: (data) => {
 		if (!data) return;
@@ -1470,7 +1475,6 @@ const clearExistingDuplicate = () => {
 };
 
 const resetForm = () => {
-
 	const settings = sellingSettingsResource.data || {};
 	Object.assign(customerData.value, {
 		customer_name: "",

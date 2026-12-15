@@ -241,14 +241,14 @@ export function buildReceiptHTML(invoiceData) {
 				<div class="invoice-info">
 					<div><span>${__("Invoice #:")}</span><span><strong>${invoiceData.name}</strong></span></div>
 					<div><span>${__("Date:")}</span><span>${
-						invoiceData.posting_date && !invoiceData.posting_time
-							? formatDate(invoiceData.posting_date)
-							: formatDateTime(
-									invoiceData.posting_date
-										? `${invoiceData.posting_date} ${invoiceData.posting_time}`
-										: Date.now()
-								)
-					}</span></div>
+		invoiceData.posting_date && !invoiceData.posting_time
+			? formatDate(invoiceData.posting_date)
+			: formatDateTime(
+					invoiceData.posting_date
+						? `${invoiceData.posting_date} ${invoiceData.posting_time}`
+						: Date.now()
+			  )
+	}</span></div>
 					${
 						invoiceData.customer_name || invoiceData.customer
 							? `<div><span>${__("Customer:")}</span><span>${
@@ -258,12 +258,16 @@ export function buildReceiptHTML(invoiceData) {
 					}
 					${
 						salesPersonNames
-							? `<div><span>${__("Sales Person")}:</span><span>${salesPersonNames}</span></div>`
+							? `<div><span>${__(
+									"Sales Person"
+							  )}:</span><span>${salesPersonNames}</span></div>`
 							: ""
 					}
 					${
 						invoiceData.coupon_code
-							? `<div><span>${__("Coupon:")}</span><span>${invoiceData.coupon_code}</span></div>`
+							? `<div><span>${__("Coupon:")}</span><span>${
+									invoiceData.coupon_code
+							  }</span></div>`
 							: ""
 					}
 					${
@@ -423,6 +427,24 @@ async function resolvePrintSettings(posProfile, printFormat, letterhead) {
 // ============================================================================
 
 /**
+ * Open the server-rendered receipt (/printview) in a new window; false when the browser blocked it.
+ * The server renders it from the invoice name alone, so no invoice data has to be loaded first.
+ */
+function openPrintView(doctype, name, printFormat, letterhead) {
+	const params = new URLSearchParams({
+		doctype: doctype || "Sales Invoice",
+		name,
+		format: printFormat || DEFAULT_PRINT_FORMAT,
+		no_letterhead: letterhead ? 0 : 1,
+		_lang: "en",
+		trigger_print: 1,
+		_t: Date.now(),
+	});
+	if (letterhead) params.append("letterhead", letterhead);
+	return Boolean(window.open(`/printview?${params}`, "_blank", "width=800,height=600"));
+}
+
+/**
  * Open Frappe's /printview in a new browser window.
  * The page includes trigger_print=1 so the OS print dialog appears automatically.
  * Falls back to the hardcoded receipt template if the popup is blocked.
@@ -443,22 +465,7 @@ export async function printInvoice(invoiceData, printFormat = null, letterhead =
 			);
 		}
 
-		const doctype = invoiceData.doctype || "Sales Invoice";
-		const format = printFormat || DEFAULT_PRINT_FORMAT;
-
-		const params = new URLSearchParams({
-			doctype,
-			name: invoiceData.name,
-			format,
-			no_letterhead: letterhead ? 0 : 1,
-			_lang: "en",
-			trigger_print: 1,
-			_t: Date.now(),
-		});
-		if (letterhead) params.append("letterhead", letterhead);
-
-		const printWindow = window.open(`/printview?${params}`, "_blank", "width=800,height=600");
-		if (!printWindow) {
+		if (!openPrintView(invoiceData.doctype, invoiceData.name, printFormat, letterhead)) {
 			throw new Error("Popup blocked — check your browser settings.");
 		}
 		return true;
@@ -487,6 +494,12 @@ export async function printInvoiceByName(invoiceName, printFormat = null, letter
 		}
 		const settings = await resolvePrintSettings(localDoc.pos_profile, printFormat, letterhead);
 		return printInvoice(localDoc, settings.printFormat, settings.letterhead);
+	}
+	// The caller already knows the print format (the loaded POS Profile): the receipt needs no
+	// invoice fetch and no profile fetch. If the browser blocks the window, fall through to the
+	// fetched document, which the fallback receipt needs.
+	if (printFormat && openPrintView("Sales Invoice", invoiceName, printFormat, letterhead)) {
+		return true;
 	}
 	const invoiceDoc = await call("pos_next.api.invoices.get_invoice", {
 		invoice_name: invoiceName,

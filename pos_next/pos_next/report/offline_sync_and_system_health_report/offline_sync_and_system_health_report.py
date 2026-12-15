@@ -139,9 +139,12 @@ def get_data(filters):
 
 def get_conditions(filters):
 	"""Build WHERE conditions"""
-	# Online submit keys (D-19) share the table; they are not offline syncs. The totals
-	# and the chart are built from these rows, so they leave them out too.
-	conditions = [f"ois.offline_id NOT LIKE '{ONLINE_SUBMIT_KEY_PREFIX}%%'"]
+	# Draft-stage rows ("<checkout key>:d<n>", see update_invoice) and online submit keys (D-19)
+	# share the table; neither are offline syncs. The totals and chart are built from these rows.
+	conditions = [
+		"ois.offline_id NOT LIKE '%%:d%%'",
+		f"ois.offline_id NOT LIKE '{ONLINE_SUBMIT_KEY_PREFIX}%%'",
+	]
 
 	if filters.get("from_date"):
 		conditions.append("ois.synced_at >= %(from_date)s")
