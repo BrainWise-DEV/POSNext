@@ -513,6 +513,7 @@ def get_customer_defaults():
 	(non-group) Customer Groups. Same permission as create_customer.
 	"""
 	frappe.has_permission("Customer", "create", throw=True)
+	ensure_desk_user()
 	return {
 		"customer_group": frappe.db.get_single_value("Selling Settings", "customer_group"),
 		"territory": frappe.db.get_single_value("Selling Settings", "territory"),
@@ -535,6 +536,7 @@ def get_governorates():
 	Names only; same permission as creating or editing a customer.
 	"""
 	_can_edit_customers()
+	ensure_desk_user()
 	return frappe.get_all("POS Governorate", pluck="name", order_by="name asc", limit_page_length=500)
 
 
@@ -542,6 +544,7 @@ def get_governorates():
 def get_districts(governorate=None):
 	"""Districts of one governorate for the customer dialog (D-R4-10). Same permission."""
 	_can_edit_customers()
+	ensure_desk_user()
 	if not governorate:
 		return []
 	return frappe.get_all(
