@@ -208,12 +208,25 @@ def _get_magento_config():
 	except Exception:
 		return None
 	url = str(values.get("magento_url") or "").strip().rstrip("/")
-	use_prod = cint(values.get("token"))
-	auth = values.get("magento_admin_prod_auth") if use_prod else values.get("magento_auth")
-	auth = str(auth or "").strip()
+	auth = _get_magento_auth(values)
 	if not url or not auth:
 		return None
 	return url, {"Authorization": f"Bearer {auth}", "Content-Type": "application/json"}
+
+
+def _get_magento_auth(values):
+	"""Admin token for the environment selected by the `token` checkbox (same switch as masar_miraaya base_data); falls back to the other field when the selected one is empty."""
+	production = cint(values.get("token"))
+	fields = (
+		("magento_admin_prod_auth", "magento_auth")
+		if production
+		else ("magento_auth", "magento_admin_prod_auth")
+	)
+	for field in fields:
+		auth = str(values.get(field) or "").strip()
+		if auth:
+			return auth
+	return ""
 
 
 # ---------------------------------------------------------------------------
