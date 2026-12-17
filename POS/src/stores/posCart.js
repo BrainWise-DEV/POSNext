@@ -679,6 +679,7 @@ export const usePOSCartStore = defineStore("posCart", () => {
 		if (!eligible && !hasFnfLines) return;
 
 		const payload = buildOfferEvaluationPayload(currentProfile);
+		const askedFor = offerCartSignature();
 		const response = await call(method, {
 			customer: payload.customer,
 			items: payload.items,
@@ -686,6 +687,9 @@ export const usePOSCartStore = defineStore("posCart", () => {
 			pos_profile: posProfile.value || undefined,
 		});
 		if (signal?.aborted || (generation > 0 && generation < cartGeneration)) return;
+		// J1: the cart changed while the answer was out (a qty typed or pressed before its
+		// debounce ran): the answer is for the old cart. The next pass asks for this one.
+		if (offerCartSignature() !== askedFor) return;
 
 		const result = normalizeFnfResult(response);
 		fnfResult.value = result?.eligible ? result : null;
@@ -1430,6 +1434,7 @@ export const usePOSCartStore = defineStore("posCart", () => {
 				offerProcessingState.value.error = null;
 
 				const invoiceData = buildOfferEvaluationPayload(currentProfile);
+				const askedFor = offerCartSignature();
 
 				const response = await applyOffersResource.submit({
 					invoice_data: invoiceData,
@@ -1437,6 +1442,15 @@ export const usePOSCartStore = defineStore("posCart", () => {
 				});
 
 				if (signal?.aborted) return;
+				if (offerCartSignature() !== askedFor) {
+					appliedOffers.value = appliedOffers.value.filter((entry) =>
+						remainingCodes.includes(entry.code)
+					);
+					debouncedProcessOffers();
+					offersDialogRef?.resetApplyingState();
+					result = true;
+					return;
+				}
 
 				const {
 					items: responseItems,
@@ -1547,12 +1561,19 @@ export const usePOSCartStore = defineStore("posCart", () => {
 						// Reapply only valid offers
 						const invoiceData = buildOfferEvaluationPayload(currentProfile);
 						const sentHash = generateCartHash();
+						// J1: an answer for a cart the cashier changed meanwhile is dropped,
+						// as in processOffersInternal, and the current cart is priced instead.
+						const askedFor = offerCartSignature();
 						const response = await applyOffersResource.submit({
 							invoice_data: invoiceData,
 							selected_offers: validOfferCodes,
 						});
 
-						if (activeSignal?.aborted || generateCartHash() !== sentHash) return false;
+						if (activeSignal?.aborted) return false;
+						if (offerCartSignature() !== askedFor || generateCartHash() !== sentHash) {
+							debouncedProcessOffers();
+							return false;
+						}
 
 						const {
 							items: responseItems,
@@ -2455,6 +2476,12 @@ export const usePOSCartStore = defineStore("posCart", () => {
 		// Update offer snapshot for eligibility checking
 		syncOfferSnapshot();
 
+		// J1: what this pass prices. A qty change while an answer is out does not move
+		// cartGeneration until its debounce runs, so the generation check alone lets the old
+		// cart's answer through, and stamping the hash of the new cart then skips pricing it.
+		const pricedCart = offerCartSignature();
+		const cartChangedMeanwhile = () => offerCartSignature() !== pricedCart;
+
 		// === OFFLINE MODE ===
 		// When offline, use cached offers and apply discounts client-side
 		if (offlineState.isOffline) {
@@ -2530,6 +2557,10 @@ export const usePOSCartStore = defineStore("posCart", () => {
 
 				// Check for cancellation or stale operation
 				if (signal?.aborted || (generation > 0 && generation < cartGeneration)) return;
+				if (cartChangedMeanwhile()) {
+					debouncedProcessOffers();
+					return;
+				}
 
 				const {
 					items: responseItems,
@@ -2597,6 +2628,12 @@ export const usePOSCartStore = defineStore("posCart", () => {
 			if (!evaluatedOnServer) {
 				await evaluateFriendsAndFamilyOnly(currentProfile, signal, generation);
 				if (signal?.aborted || (generation > 0 && generation < cartGeneration)) return;
+				// Its answer was for the cart this pass priced, and was dropped if the cart
+				// changed meanwhile: then the hash below would mark the new cart as priced.
+				if (cartChangedMeanwhile()) {
+					debouncedProcessOffers();
+					return;
+				}
 			}
 			// Update last processed hash on success
 			offerProcessingState.value.lastCartHash = generateCartHash();
