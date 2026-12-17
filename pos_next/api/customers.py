@@ -3,10 +3,15 @@ POS Next Customer API
 Handles customer search, creation, and management for POS operations
 """
 
+import re
+
 import frappe
 from frappe import _
+from frappe.utils import cint
+from frappe.utils.nestedset import get_descendants_of
 
 from pos_next.api.constants import EMAIL_VERIFICATION_FIELDS
+from pos_next.api.security import ensure_desk_user, ensure_pos_user
 from pos_next.integrations.registry import (
 	ExistingCustomerFound,
 	after_customer_insert,
@@ -16,6 +21,227 @@ from pos_next.integrations.registry import (
 	resolve_existing_customer,
 	validate_customer_create,
 )
+from pos_next.utils import validate_pos_profile_access
+
+MAX_CUSTOMERS_LIMIT = 50
+
+CUSTOMER_DETAIL_FIELDS = (
+	"name",
+	"customer_name",
+	"customer_type",
+	"customer_group",
+	"territory",
+	"mobile_no",
+	"email_id",
+	"disabled",
+	"loyalty_program",
+	"default_currency",
+	"default_price_list",
+	"custom_governorate",
+	"custom_district",
+	"custom_first_name",
+	"custom_last_name",
+	"custom_is_publish",
+	*EMAIL_VERIFICATION_FIELDS,
+)
+
+_ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_PHONE_LIKE_RE = re.compile(r"^[\+\d][\d\s\-\(\)]*$")
+
+
+def _normalize_pos_profile(pos_profile) -> str | None:
+	"""Normalize a caller-supplied POS Profile identifier to a stripped name or None."""
+	if isinstance(pos_profile, dict):
+		pos_profile = pos_profile.get("name") or pos_profile.get("pos_profile")
+	if isinstance(pos_profile, str):
+		pos_profile = pos_profile.strip()
+	return pos_profile or None
+
+
+def _get_allowed_customer_groups(profile_doc) -> list[str]:
+	"""Return expanded Customer Groups allowed by a POS Profile.
+
+	Supports both standard ERPNext ``POS Profile.customer_groups`` child table and
+	legacy/custom singular ``customer_group`` fields, expanding parent nodes to
+	include their nested-set descendants.
+	"""
+	if not profile_doc:
+		return []
+
+	roots: list[str] = []
+	rows = (
+		profile_doc.get("customer_groups")
+		if hasattr(profile_doc, "get")
+		else getattr(profile_doc, "customer_groups", None)
+	)
+	if rows:
+		for row in rows:
+			group = (
+				row.get("customer_group")
+				if isinstance(row, dict) or hasattr(row, "get")
+				else getattr(row, "customer_group", None)
+			)
+			if group and group not in roots:
+				roots.append(group)
+
+	singular = (
+		profile_doc.get("customer_group")
+		if hasattr(profile_doc, "get")
+		else getattr(profile_doc, "customer_group", None)
+	)
+	if singular and singular not in roots:
+		roots.append(singular)
+
+	if not roots:
+		return []
+
+	allowed: list[str] = []
+	seen: set[str] = set()
+	for root in roots:
+		if root not in seen:
+			seen.add(root)
+			allowed.append(root)
+		try:
+			descendants = get_descendants_of("Customer Group", root, ignore_permissions=True)
+		except Exception:
+			descendants = []
+		for child in descendants or ():
+			if child and child not in seen:
+				seen.add(child)
+				allowed.append(child)
+	return allowed
+
+
+def _escape_like_prefix(term: str) -> str:
+	"""Escape SQL LIKE wildcards in a user search term and append trailing ``%``."""
+	escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+	return f"{escaped}%"
+
+
+def _get_profile_calling_code(profile_doc) -> str | None:
+	"""Return numeric country calling code (e.g. '966', '964', '20') for a POS Profile's country."""
+	country = (
+		profile_doc.get("country")
+		if hasattr(profile_doc, "get")
+		else getattr(profile_doc, "country", None)
+	)
+	if not country:
+		return None
+	try:
+		import phonenumbers
+
+		iso_code = frappe.db.get_value("Country", country, "code")
+		if not iso_code:
+			return None
+		cc = phonenumbers.country_code_for_region(str(iso_code).strip().upper())
+		return str(cc) if cc else None
+	except Exception:
+		return None
+
+
+def _build_phone_prefixes(term: str, calling_code: str | None = None) -> list[str]:
+	"""Return deduplicated indexed prefix patterns for a phone-like search term."""
+	normalized = term.translate(_ARABIC_DIGITS).strip()
+	compact = re.sub(r"[\s\(\)]+", "", normalized)
+	digits_only = re.sub(r"\D", "", compact)
+
+	prefixes: list[str] = []
+
+	def add(value: str):
+		if value and value not in prefixes:
+			prefixes.append(value)
+
+	add(normalized)
+	if compact != normalized:
+		add(compact)
+
+	if digits_only:
+		if not compact.startswith("+"):
+			add(f"+{digits_only}")
+			if calling_code:
+				local = digits_only.lstrip("0")
+				if local and not digits_only.startswith(calling_code):
+					add(f"+{calling_code}{local}")
+					add(f"+{calling_code}-{local}")
+		elif calling_code and compact.startswith(f"+{calling_code}"):
+			rest = compact[len(calling_code) + 1 :].lstrip("-")
+			if rest:
+				add(f"+{calling_code}{rest}")
+				add(f"+{calling_code}-{rest}")
+
+	return [_escape_like_prefix(p) for p in prefixes]
+
+
+def _build_customer_search_branches(search_term: str, calling_code: str | None = None) -> list[tuple[str, str]]:
+	"""Build ordered (field, LIKE prefix pattern) pairs that each use a B-tree range scan.
+
+	Avoiding leading ``%`` wildcards and cross-column ``OR`` predicates prevents MariaDB
+	from falling into a full index/table scan when searching millions of Customer rows.
+	"""
+	prefix = _escape_like_prefix(search_term)
+	branches: list[tuple[str, str]] = []
+
+	def add(field: str, pattern: str):
+		pair = (field, pattern)
+		if pair not in branches:
+			branches.append(pair)
+
+	if "@" in search_term:
+		add("email_id", prefix)
+		add("customer_name", prefix)
+		add("name", prefix)
+		return branches
+
+	normalized_phone = search_term.translate(_ARABIC_DIGITS).strip()
+	if _PHONE_LIKE_RE.match(normalized_phone):
+		for phone_pattern in _build_phone_prefixes(search_term, calling_code=calling_code):
+			add("mobile_no", phone_pattern)
+		add("name", prefix)
+		add("customer_name", prefix)
+		return branches
+
+	add("customer_name", prefix)
+	add("name", prefix)
+	add("email_id", prefix)
+	add("mobile_no", prefix)
+	return branches
+
+
+def _search_customers_indexed(
+	base_filters: dict,
+	search_term: str,
+	fields: list[str],
+	limit: int,
+	calling_code: str | None = None,
+) -> list[dict]:
+	"""Run indexed prefix lookups per column via ``frappe.get_list`` and merge results."""
+	branches = _build_customer_search_branches(search_term, calling_code=calling_code)
+	seen: set[str] = set()
+	merged: list[dict] = []
+
+	for field, pattern in branches:
+		if len(merged) >= limit:
+			break
+
+		branch_filters = {**base_filters, field: ["like", pattern]}
+		rows = frappe.get_list(
+			"Customer",
+			filters=branch_filters,
+			fields=fields,
+			limit_page_length=limit,
+			order_by=f"{field} asc",
+		)
+		for row in rows:
+			cust_name = row.get("name")
+			if not cust_name or cust_name in seen:
+				continue
+			seen.add(cust_name)
+			merged.append(row)
+			if len(merged) >= limit:
+				break
+
+	merged.sort(key=lambda r: (r.get("customer_name") or r.get("name") or "").lower())
+	return merged[:limit]
 
 
 @frappe.whitelist()
@@ -24,63 +250,89 @@ def get_customers(search_term="", pos_profile=None, limit=20, modified_since=Non
 	Search customers for inline customer selection in POS.
 
 	Args:
-	    search_term (str): Search query (name, mobile, or customer ID)
-	    pos_profile (str): POS Profile to filter by customer group
-	    limit (int): Maximum number of results to return
+	    search_term (str): Search query (name, mobile, email, or customer ID)
+	    pos_profile (str): POS Profile (required) for access validation and customer group scoping
+	    limit (int): Maximum number of results to return (clamped to 1..50)
 	    modified_since (str): Fetch customers modified after this timestamp (ISO format)
 
 	Returns:
 	    list: List of customer dictionaries with name, customer_name, mobile_no, email_id, disabled
 	"""
+	ensure_desk_user()
+	pos_profile = _normalize_pos_profile(pos_profile)
+	ensure_pos_user(pos_profile)
+	if not frappe.has_permission("Customer", "read"):
+		frappe.throw(_("You don't have permission to view customers"), frappe.PermissionError)
 	try:
 		frappe.logger().debug(
 			f"get_customers called with search_term={search_term}, pos_profile={pos_profile}, limit={limit}, modified_since={modified_since}"
 		)
 
 		filters = {}
-		or_filters = []
 
-		# Filter by POS Profile customer group if specified
-		if pos_profile:
-			frappe.logger().debug(f"Loading POS Profile: {pos_profile}")
-			profile_doc = frappe.get_cached_doc("POS Profile", pos_profile)
-			# Check if customer_group field exists (it may not exist in all versions)
-			if hasattr(profile_doc, "customer_group") and profile_doc.customer_group:
-				filters["customer_group"] = profile_doc.customer_group
-				frappe.logger().debug(f"Filtering by customer_group: {profile_doc.customer_group}")
+		# Always load the authorized POS Profile and enforce its Customer Group scoping
+		profile_doc = frappe.get_cached_doc("POS Profile", pos_profile)
+		allowed_groups = _get_allowed_customer_groups(profile_doc)
+		if allowed_groups:
+			filters["customer_group"] = ["in", allowed_groups]
+			frappe.logger().debug(f"Filtering by allowed customer_groups: {allowed_groups}")
 
 		if modified_since:
 			# Delta sync: include disabled customers so frontend can purge them
 			filters["modified"] = [">=", modified_since]
 		else:
-			# Full fetch: only active customers
+			# Active customers only
 			filters["disabled"] = 0
+
+		fields = ["name", "customer_name", "mobile_no", "email_id", "disabled", *EMAIL_VERIFICATION_FIELDS]
+		parsed_limit = cint(limit)
+		if parsed_limit <= 0:
+			frappe.throw(_("Limit must be a positive integer"), frappe.ValidationError)
+		customer_limit = min(parsed_limit, MAX_CUSTOMERS_LIMIT)
 
 		search_term = (search_term or "").strip()
 		if search_term:
-			like_term = f"%{search_term}%"
-			or_filters = [
-				["Customer", "name", "like", like_term],
-				["Customer", "customer_name", "like", like_term],
-				["Customer", "mobile_no", "like", like_term],
-				["Customer", "email_id", "like", like_term],
-			]
-
-		customer_limit = limit if limit not in (None, 0) else frappe.db.count("Customer", filters)
-		result = frappe.get_all(
-			"Customer",
-			filters=filters,
-			or_filters=or_filters or None,
-			fields=["name", "customer_name", "mobile_no", "email_id", "disabled", *EMAIL_VERIFICATION_FIELDS],
-			limit=customer_limit,
-			order_by="customer_name asc",
-		)
+			calling_code = _get_profile_calling_code(profile_doc)
+			result = _search_customers_indexed(
+				base_filters=filters,
+				search_term=search_term,
+				fields=fields,
+				limit=customer_limit,
+				calling_code=calling_code,
+			)
+		else:
+			result = frappe.get_list(
+				"Customer",
+				filters=filters,
+				fields=fields,
+				limit_page_length=customer_limit,
+				order_by="customer_name asc",
+			)
 		frappe.logger().debug(f"get_customers returned {len(result)} customers")
 		return result
+	except (frappe.AuthenticationError, frappe.PermissionError, frappe.ValidationError):
+		raise
 	except Exception as e:
 		frappe.logger().error(f"Error in get_customers: {e!s}")
 		frappe.logger().error(frappe.get_traceback())
 		frappe.throw(_("Error fetching customers: {0}").format(str(e)))
+
+
+def _drop_rename_note():
+	"""Drop ERPNext's "Changed customer name to ... already exists" note.
+
+	Duplicate display names are allowed; the record keeps ERPNext's unique ID, and the
+	note reads as an error to cashiers. Matches the translated text, so it works in any
+	language, and leaves every other message in place.
+	"""
+	prefix = _("Changed customer name to '{}' as '{}' already exists.").split("{}")[0]
+
+	def text(entry):
+		message = entry.get("message") if isinstance(entry, dict) else entry
+		return message if isinstance(message, str) else ""
+
+	log = frappe.local.message_log
+	log[:] = [entry for entry in log if not text(entry).startswith(prefix)]
 
 
 @frappe.whitelist()
@@ -111,14 +363,17 @@ def create_customer(
 	    pos_profile (str): POS Profile (optional, preferred for context-aware loyalty assignment)
 	    custom_governorate (str): Governorate (optional)
 	    custom_district (str): District (optional, must belong to the governorate)
-	    custom_first_name (str): First name for Magento sync (required when masar_miraaya installed)
-	    custom_last_name (str): Last name for Magento sync (required when masar_miraaya installed)
-	    custom_is_publish (int): Publish customer to Magento (default 1)
+	    custom_first_name (str): First name (required when the customer sync provider requires split names)
+	    custom_last_name (str): Last name (required when the customer sync provider requires split names)
+	    custom_is_publish (int): Publish customer to the external store (default 1)
 
 	Returns:
 	    dict: Created customer document
 	"""
 	# Check if user has permission to create customers
+	ensure_desk_user()
+	if pos_profile:
+		ensure_pos_user(pos_profile)
 	if not frappe.has_permission("Customer", "create"):
 		frappe.throw(_("You don't have permission to create customers"), frappe.PermissionError)
 
@@ -188,6 +443,7 @@ def create_customer(
 	try:
 		try:
 			customer.insert()
+			_drop_rename_note()
 			if sync_external_customer:
 				after_customer_insert(
 					customer,
@@ -247,6 +503,57 @@ def _is_leaf_customer_group(name):
 	if not name:
 		return False
 	return frappe.db.get_value("Customer Group", name, "is_group") == 0
+
+
+@frappe.whitelist()
+def get_customer_defaults():
+	"""What the new-customer dialog needs and a cashier cannot read itself.
+
+	Returns the Selling Settings default Customer Group and Territory, and the selectable
+	(non-group) Customer Groups. Same permission as create_customer.
+	"""
+	frappe.has_permission("Customer", "create", throw=True)
+	ensure_desk_user()
+	return {
+		"customer_group": frappe.db.get_single_value("Selling Settings", "customer_group"),
+		"territory": frappe.db.get_single_value("Selling Settings", "territory"),
+		"customer_groups": frappe.get_all(
+			"Customer Group", filters={"is_group": 0}, pluck="name", limit_page_length=500
+		),
+	}
+
+
+def _can_edit_customers():
+	"""The customer dialog's permission: create a customer, or edit one."""
+	if not (frappe.has_permission("Customer", "create") or frappe.has_permission("Customer", "write")):
+		frappe.throw(_("Not permitted to create or edit customers"), frappe.PermissionError)
+
+
+@frappe.whitelist()
+def get_governorates():
+	"""Governorates for the customer dialog, which a cashier cannot list itself (D-R4-10).
+
+	Names only; same permission as creating or editing a customer.
+	"""
+	_can_edit_customers()
+	ensure_desk_user()
+	return frappe.get_all("POS Governorate", pluck="name", order_by="name asc", limit_page_length=500)
+
+
+@frappe.whitelist()
+def get_districts(governorate=None):
+	"""Districts of one governorate for the customer dialog (D-R4-10). Same permission."""
+	_can_edit_customers()
+	ensure_desk_user()
+	if not governorate:
+		return []
+	return frappe.get_all(
+		"POS District",
+		filters={"governorate": governorate},
+		fields=["name", "district"],
+		order_by="district asc",
+		limit_page_length=0,
+	)
 
 
 def _is_leaf_territory(name):
@@ -404,37 +711,60 @@ def get_default_loyalty_program_from_settings(company=None, pos_profile=None):
 
 
 @frappe.whitelist()
-def get_customer_details(customer):
+def get_customer_details(customer, pos_profile=None):
 	"""
-	Get detailed customer information.
+	Get detailed customer information (allowlisted POS fields only).
 
 	Args:
 	    customer (str): Customer ID
+	    pos_profile (str): POS Profile (required) for access validation and customer group scoping
 
 	Returns:
-	    dict: Customer details
+	    dict: Allowlisted customer fields
 	"""
+	ensure_desk_user()
+	pos_profile = _normalize_pos_profile(pos_profile)
+	ensure_pos_user(pos_profile)
 	if not customer:
 		frappe.throw(_("Customer is required"))
 
+	if not frappe.has_permission("Customer", "read", customer):
+		frappe.throw(_("You don't have permission to view this customer"), frappe.PermissionError)
+
 	# Avoid a stale cache after the primary Contact (and fetch_from fields) change.
-	return frappe.get_doc("Customer", customer).as_dict()
+	doc = frappe.get_doc("Customer", customer)
+	profile_doc = frappe.get_cached_doc("POS Profile", pos_profile)
+	allowed_groups = _get_allowed_customer_groups(profile_doc)
+	if allowed_groups:
+		default_customer = (
+			profile_doc.get("customer")
+			if hasattr(profile_doc, "get")
+			else getattr(profile_doc, "customer", None)
+		)
+		if doc.name != default_customer and doc.get("customer_group") not in allowed_groups:
+			frappe.throw(_("You don't have permission to view this customer"), frappe.PermissionError)
+	return {
+		field: doc.get(field)
+		for field in CUSTOMER_DETAIL_FIELDS
+		if doc.get(field) is not None
+		or field in ("name", "customer_name", "mobile_no", "email_id", "disabled")
+	}
 
 
 @frappe.whitelist()
 def update_customer(
-	name,
-	customer_name=None,
-	mobile_no=None,
-	email_id=None,
-	customer_group=None,
-	territory=None,
-	custom_governorate=None,
-	custom_district=None,
-	custom_first_name=None,
-	custom_last_name=None,
-	pos_profile=None,
-	company=None,
+	name: str,
+	customer_name: str | None = None,
+	mobile_no: str | None = None,
+	email_id: str | None = None,
+	customer_group: str | None = None,
+	territory: str | None = None,
+	custom_governorate: str | None = None,
+	custom_district: str | None = None,
+	custom_first_name: str | None = None,
+	custom_last_name: str | None = None,
+	pos_profile: str | None = None,
+	company: str | None = None,
 ):
 	"""Update an existing POS customer, including email and mobile.
 
@@ -443,12 +773,17 @@ def update_customer(
 	successful save, then fetch_from overwrites them with the unchanged Contact.
 	This updates the Contact first, then the Customer.
 	"""
+	ensure_desk_user()
+	if pos_profile:
+		ensure_pos_user(pos_profile)
 	if not name:
 		frappe.throw(_("Customer is required"))
 
 	customer = frappe.get_doc("Customer", name)
 	if not customer.has_permission("write"):
 		frappe.throw(_("You don't have permission to update this customer"), frappe.PermissionError)
+	if pos_profile:
+		validate_pos_profile_access(pos_profile, frappe.PermissionError)
 	meta = frappe.get_meta("Customer")
 
 	first = (custom_first_name or "").strip()
@@ -462,6 +797,33 @@ def update_customer(
 		customer_name = (customer_name or "").strip()
 		if not customer_name:
 			frappe.throw(_("Customer name is required"))
+
+	# A changed email or phone must not take over another customer's (same rule as create).
+	email_changed = (
+		email_id is not None and (email_id or "").strip().lower() != (customer.email_id or "").strip().lower()
+	)
+	mobile_changed = mobile_no is not None and (mobile_no or "").strip() != (customer.mobile_no or "").strip()
+	if email_changed or mobile_changed:
+		existing = resolve_existing_customer(
+			customer_name=customer_name or customer.customer_name,
+			email_id=(email_id or "").strip() if email_changed else None,
+			mobile_no=(mobile_no or "").strip() if mobile_changed else None,
+			custom_first_name=first or customer.get("custom_first_name"),
+			custom_last_name=last or customer.get("custom_last_name"),
+			custom_is_publish=customer.get("custom_is_publish") or 0,
+			customer_group=customer.customer_group,
+			territory=customer.territory,
+			company=company,
+			pos_profile=pos_profile,
+			exclude_customer=name,
+		)
+		found = (existing or {}).get("existing_customer")
+		if found and found.get("name") != name:
+			return {
+				"already_exists": True,
+				"message": existing.get("message") or _("A customer with this email already exists."),
+				"existing_customer": found,
+			}
 
 	validate_customer_create(
 		customer_name=customer_name or customer.customer_name,

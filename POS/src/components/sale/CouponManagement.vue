@@ -1270,7 +1270,7 @@ onMounted(() => {
 
 // Methods
 function handleCustomerSearch(query) {
-	customerStore.setSearchTerm(query);
+	customerStore.setSearchTerm(query, posSettingsStore.settings.pos_profile);
 }
 
 function loadCoupons() {

@@ -314,6 +314,34 @@ class TestPOSExpenses(unittest.TestCase):
 		with self.assertRaisesRegex(RuntimeError, "Please set default Cash account"):
 			expenses._resolve_payment_account("Cash", "Test Company")
 
+	@patch("pos_next.api.expenses._get_company_default_cash_account", return_value="Cash - TC")
+	@patch("pos_next.api.expenses.frappe.db.get_value")
+	def test_resolve_payment_account_falls_back_to_company_default_cash(
+		self, mock_get_value, _mock_company_cash
+	):
+		"""PN-149: Cash MoP without company override row resolves to Company.default_cash_account."""
+		mock_get_value.side_effect = [None, "Cash"]
+		self.assertEqual(expenses._resolve_payment_account("Cash", "Test Company"), "Cash - TC")
+
+	@patch("pos_next.api.expenses._get_company_default_cash_account", return_value="Cash - TC")
+	@patch("pos_next.api.expenses.frappe.db.get_value", return_value="Test Company")
+	@patch(
+		"pos_next.api.pos_profile.get_payment_methods",
+		return_value=[
+			{"mode_of_payment": "Cash", "type": "Cash", "account_type": ""},
+			{"mode_of_payment": "Credit Card", "type": "Bank", "account_type": "Bank"},
+		],
+	)
+	def test_get_cash_payment_methods_includes_cash_mop_with_company_default(
+		self, _mock_methods, _mock_get_value, _mock_company_cash
+	):
+		"""PN-149: Cash MoP using Company.default_cash_account must appear in POS Expense dropdown."""
+		result = expenses.get_cash_payment_methods("Cairo Branch")
+		self.assertEqual(len(result), 1)
+		self.assertEqual(result[0]["mode_of_payment"], "Cash")
+		self.assertEqual(result[0]["default_account"], "Cash - TC")
+		self.assertEqual(result[0]["account_type"], "Cash")
+
 	def test_coerce_account_name_handles_dict_and_string(self):
 		self.assertEqual(expenses._coerce_account_name({"account": "Cash - TC"}), "Cash - TC")
 		self.assertEqual(expenses._coerce_account_name("Cash - TC"), "Cash - TC")

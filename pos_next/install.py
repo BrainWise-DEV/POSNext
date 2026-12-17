@@ -21,11 +21,52 @@ from frappe.permissions import setup_custom_perms
 logger = logging.getLogger(__name__)
 
 
+def preserve_standard_permissions():
+	"""Copy each fixture DocType's standard permissions into Custom DocPerm first.
+
+	Any Custom DocPerm row for a DocType replaces all of its DocType permissions,
+	and the custom_docperm fixture only carries POS Next's own roles (hooks.py
+	filter). Without this, syncing it would leave e.g. Sales Invoice to the
+	POSNext Cashier alone and take it from Accounts User. Runs before the fixture
+	sync (after_install and before_migrate); a DocType that already has Custom
+	DocPerm rows is left as the site has it.
+	"""
+	from frappe.permissions import setup_custom_perms
+
+	path = frappe.get_app_path("pos_next", "fixtures", "custom_docperm.json")
+	for doctype in sorted({row["parent"] for row in frappe.get_file_json(path)}):
+		if frappe.db.exists("DocType", doctype):
+			setup_custom_perms(doctype)
+
+
+def unlock_fixture_role_profiles():
+	"""Clear any queued-job lock left on Role Profile fixtures before sync_fixtures.
+
+	``RoleProfile.on_update`` locks the document while ``update_all_users`` is
+	queued in the background (except during install/test). When ``bench migrate``
+	runs twice without a worker running between runs (e.g., CI or maintenance
+	deployments), the second ``sync_fixtures`` would otherwise fail with
+	``DocumentLockedError``.
+	"""
+	path = frappe.get_app_path("pos_next", "fixtures", "role_profile.json")
+	try:
+		rows = frappe.get_file_json(path) or []
+	except FileNotFoundError:
+		return
+	for row in rows:
+		name = row.get("name") or row.get("role_profile")
+		if name and frappe.db.exists("Role Profile", name):
+			doc = frappe.get_doc("Role Profile", name)
+			if doc.is_locked:
+				doc.unlock()
+
+
 def after_install():
 	"""Hook that runs after app installation"""
 	try:
 		log_message("POS Next: Running post-install setup", level="info")
 
+		# Before sync_fixtures (it runs after this hook)
 		keep_standard_permissions()
 
 		# Setup default print format for POS Profiles

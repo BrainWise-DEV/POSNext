@@ -631,7 +631,11 @@
 											<NumberField
 												v-model="settings.max_discount_allowed"
 												:label="__('Max Discount (%)')"
-												:description="__('Maximum discount per item')"
+												:description="
+													__(
+														'Maximum discount percentage allowed (0 = unlimited)'
+													)
+												"
 												:min="0"
 												:max="100"
 											/>
@@ -1210,7 +1214,7 @@ const settings = ref({
 	allow_user_to_edit_rate: 0,
 	disable_rounded_total: 1,
 	allow_credit_sale: 0,
-	allow_return: 0,
+	allow_return: 1,
 	allow_write_off_change: 0,
 	allow_partial_payment: 0,
 	silent_print: 0,

@@ -308,6 +308,36 @@ class TestPOSClosingShift(unittest.TestCase):
 		self.assertEqual(vat.amount, 1)
 		self.assertEqual(summary["net_total"] + vat.amount, summary["grand_total"])
 
+	def test_process_invoice_preserves_posting_time(self):
+		"""PN-146: sales and returns must expose posting_time for the Close Shift TIME column."""
+		from datetime import timedelta
+
+		summary = _empty_summary()
+		payments, taxes = [], []
+
+		sale = _invoice(
+			"ACC-SINV-2026-00299",
+			grand_total=100,
+			paid_amount=100,
+			payments=[frappe._dict({"mode_of_payment": "Cash", "amount": 100, "base_amount": 100})],
+		)
+		sale["posting_time"] = timedelta(hours=13, minutes=0)
+
+		credit_return = _invoice(
+			"ACC-SINV-2026-00300",
+			grand_total=-100,
+			paid_amount=0,
+			is_return=1,
+			payments=[],
+		)
+		credit_return["posting_time"] = timedelta(hours=13, minutes=7)
+
+		txn_sale = _process_invoice(sale, "sales_invoice", "EGP", "Cash", payments, taxes, summary)
+		txn_ret = _process_invoice(credit_return, "sales_invoice", "EGP", "Cash", payments, taxes, summary)
+
+		self.assertEqual(txn_sale["posting_time"], "13:00:00")
+		self.assertEqual(txn_ret["posting_time"], "13:07:00")
+
 
 class TestClosingShiftExpenseAggregation(FrappeTestCase):
 	"""T4 — expenses meet payment_reconciliation and total_pos_expenses.
@@ -433,3 +463,28 @@ class TestClosingShiftExpenseAggregation(FrappeTestCase):
 		self.assertEqual(len(closing["pos_expenses"]), 2)
 		self.assertEqual(sum(flt(r["amount"]) for r in closing["pos_expenses"]), 35)
 		self.assertEqual(flt(self._cash_row(closing)["expected_amount"]), self.OPENING_AMOUNT - 35)
+
+	def test_payment_entries_counted_in_both_expected_and_collected(self):
+		"""PN-146: Payment Entries linked to the shift must be reflected in both expected_amount and collected_amount."""
+		from unittest.mock import patch
+
+		shift = self._make_opening_shift()
+		fake_pe = frappe._dict(
+			{
+				"name": "ACC-PAY-2026-00001",
+				"mode_of_payment": self.MODE_OF_PAYMENT,
+				"paid_amount": 20,
+				"base_paid_amount": 20,
+				"posting_date": "2026-09-08",
+				"party": "Test Customer",
+			}
+		)
+
+		with patch(
+			"pos_next.pos_next.doctype.pos_closing_shift.pos_closing_shift.get_payments_entries",
+			return_value=[fake_pe],
+		):
+			closing = self._closing_from(shift)
+
+		self.assertEqual(flt(closing["collected_amount"]), 20)
+		self.assertEqual(flt(self._cash_row(closing)["expected_amount"]), self.OPENING_AMOUNT + 20)
