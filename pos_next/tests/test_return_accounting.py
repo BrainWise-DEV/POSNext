@@ -184,6 +184,19 @@ class TestACashRefund(_AccountingBase):
 		original.reload()
 		self.assertEqual(original.outstanding_amount, 0)
 
+	def test_prepared_return_keeps_the_quantity_left_after_an_earlier_return(self):
+		original = self._sell()
+		self._return(original, units=1, refund=RATE)
+
+		prepared = invoices.prepare_return_invoice(original.name)
+
+		self.assertEqual(len(prepared["items"]), 1)
+		item = prepared["items"][0]
+		self.assertEqual(item["original_qty"], QTY)
+		self.assertEqual(item["already_returned"], 1)
+		self.assertEqual(item["remaining_qty"], 1)
+		self.assertEqual(item["qty"], -1)
+
 	def test_a_refund_of_more_than_the_return_is_refused_whichever_sign_it_has(self):
 		original = self._sell()
 

@@ -2432,8 +2432,11 @@ def prepare_return_invoice(invoice_name, pos_opening_shift=None):
 	def process_return_item(item):
 		"""Process single item for return, returns None if not returnable."""
 		item_ref = item.get("sales_invoice_item") or item.get("item_code")
-		original_qty = abs(flt(item.get("qty", 0)))
-		remaining_qty = original_qty - returned_qty_map.get(item_ref, 0)
+		already_returned = returned_qty_map.get(item_ref, 0)
+		# ERPNext's make_sales_return already reduces qty for earlier returns. Keep that
+		# remaining quantity instead of subtracting the earlier returns a second time.
+		remaining_qty = abs(flt(item.get("qty", 0)))
+		original_qty = remaining_qty + already_returned
 
 		if remaining_qty <= 0:
 			return None
@@ -2461,7 +2464,7 @@ def prepare_return_invoice(invoice_name, pos_opening_shift=None):
 		return {
 			**item,
 			"original_qty": original_qty,
-			"already_returned": original_qty - remaining_qty,
+			"already_returned": already_returned,
 			"remaining_qty": remaining_qty,
 			"qty": -remaining_qty,
 			"price_list_rate": price_list_rate,
