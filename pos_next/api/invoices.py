@@ -10,7 +10,7 @@ from erpnext.stock.doctype.batch.batch import get_batch_no, get_batch_qty
 from frappe import _
 from frappe.utils import cint, cstr, flt, get_datetime, nowdate, nowtime
 
-from pos_next.api.pricing import enforce_server_side_pricing
+from pos_next.api.pricing import enforce_coupon_header_discount, enforce_server_side_pricing
 from pos_next.api.security import ensure_desk_user, ensure_pos_user, is_pos_supervisor
 from pos_next.db_errors import is_lock_error, reraise_if_lock_error
 from pos_next.diagnostics import log_lock_failure
@@ -1160,7 +1160,10 @@ def _save_draft(data: dict):
 		timer.mark("set_missing_values")
 
 		# Validate and track POS Coupon if coupon_code is provided
+		coupon_must_cover_discount = invoice_doc.flags.get("pos_coupon_must_cover_discount")
 		coupon_code = data.get("coupon_code")
+		if not coupon_code and coupon_must_cover_discount:
+			coupon_code = invoice_doc.get("coupon_code")  # the one the draft was saved with
 		if coupon_code:
 			from pos_next.pos_next.doctype.pos_coupon.pos_coupon import check_coupon_code
 
@@ -1173,6 +1176,9 @@ def _save_draft(data: dict):
 
 			# Store coupon code on invoice for tracking
 			invoice_doc.coupon_code = coupon_code
+
+			if coupon_must_cover_discount:
+				enforce_coupon_header_discount(invoice_doc, coupon_result["coupon"])
 
 		timer.mark("coupon_check")
 
