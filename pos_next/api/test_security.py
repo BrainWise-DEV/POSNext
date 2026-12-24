@@ -13,6 +13,12 @@ from frappe.tests.utils import FrappeTestCase
 from pos_next.api import security
 
 GUARD_NAMES = {"ensure_desk_user", "ensure_pos_user", "ensure_pos_supervisor"}
+# Document controller overrides inherit Frappe's run_doc_method permission checks and are also
+# called internally during Document.validate(); adding ensure_desk_user() there would break
+# non-desk invoice creation.
+CONTROLLER_OVERRIDE_EXEMPTIONS = {
+	("overrides/sales_invoice.py", "set_missing_values"),
+}
 
 
 class TestSecurityGuards(FrappeTestCase):
@@ -155,6 +161,10 @@ class TestSecurityGuards(FrappeTestCase):
 						is_whitelisted = True
 
 				if not is_whitelisted or is_guest:
+					continue
+
+				rel_path = path.relative_to(app_root).as_posix()
+				if (rel_path, node.name) in CONTROLLER_OVERRIDE_EXEMPTIONS:
 					continue
 
 				# First executable statement (after optional docstring) must invoke a guard before any try:

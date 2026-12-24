@@ -43,7 +43,10 @@ export async function cleanupUserSession() {
 	const uiStore = usePOSUIStore();
 	const customerSearchStore = useCustomerSearchStore();
 	customerSearchStore.reset();
-	cartStore.clearCart();
+	// The next cashier starts without the last unanswered submit's key (Ruling 141).
+	cartStore.dropPendingSubmit();
+	// Clears the cart and forgets its saved copy, so the next user never sees it (D-4)
+	await cartStore.stopCartPersistence();
 	// Reset shift/profile refs that persist in the useInvoice singleton
 	// (clearCart intentionally does NOT reset these since it's also called between transactions)
 	cartStore.posOpeningShift = null;

@@ -284,7 +284,9 @@ class TestPOSReportsCODAndShiftClosing(FrappeTestCase):
 			if is_credit_sale:
 				submit_data["is_credit_sale"] = 1
 			return submit_invoice(
-				json.dumps({"doctype": "Sales Invoice", "name": draft["name"]}),
+				json.dumps(
+					{"doctype": "Sales Invoice", "name": draft["name"], "pos_profile": ctx.pos_profile}
+				),
 				json.dumps(submit_data),
 			)
 
