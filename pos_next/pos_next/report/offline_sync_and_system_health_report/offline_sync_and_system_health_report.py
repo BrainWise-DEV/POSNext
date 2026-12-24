@@ -7,6 +7,7 @@ from frappe.utils import flt, get_datetime, time_diff_in_hours
 
 
 def execute(filters=None):
+	filters = filters or {}
 	columns = get_columns()
 	data = get_data(filters)
 	summary = get_summary(data)
@@ -137,15 +138,16 @@ def get_data(filters):
 
 def get_conditions(filters):
 	"""Build WHERE conditions"""
+	filters = filters or {}
 	# Draft-stage rows ("<checkout key>:d<n>", see update_invoice) are bookkeeping for a cart's
 	# draft, not synced invoices. Real keys (pos_online_<uuid>, pos_offline_<uuid>) never contain ":d".
 	conditions = ["ois.offline_id NOT LIKE '%%:d%%'"]
 
 	if filters.get("from_date"):
-		conditions.append("ois.synced_at >= %(from_date)s")
+		conditions.append("DATE(ois.synced_at) >= %(from_date)s")
 
 	if filters.get("to_date"):
-		conditions.append("ois.synced_at <= %(to_date)s")
+		conditions.append("DATE(ois.synced_at) <= %(to_date)s")
 
 	if filters.get("pos_profile"):
 		conditions.append("ois.pos_profile = %(pos_profile)s")
