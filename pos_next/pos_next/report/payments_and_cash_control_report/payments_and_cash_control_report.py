@@ -7,6 +7,7 @@ from frappe.utils import flt, get_datetime, time_diff_in_hours
 
 
 def execute(filters=None):
+	filters = filters or {}
 	data, payment_methods = get_data(filters)
 	columns = get_columns(payment_methods)
 	chart = get_chart_data(data, payment_methods)
@@ -281,13 +282,14 @@ def _get_bank_deposit_data(data):
 
 def get_conditions(filters):
 	"""Build WHERE conditions"""
+	filters = filters or {}
 	conditions = []
 
 	if filters.get("from_date"):
-		conditions.append("pcs.period_end_date >= %(from_date)s")
+		conditions.append("DATE(pcs.period_end_date) >= %(from_date)s")
 
 	if filters.get("to_date"):
-		conditions.append("pcs.period_end_date <= %(to_date)s")
+		conditions.append("DATE(pcs.period_end_date) <= %(to_date)s")
 
 	if filters.get("pos_profile"):
 		conditions.append("pcs.pos_profile = %(pos_profile)s")

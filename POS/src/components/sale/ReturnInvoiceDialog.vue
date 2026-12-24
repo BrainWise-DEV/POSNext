@@ -151,7 +151,7 @@
 										</div>
 										<div class="text-end ms-2">
 											<p class="text-sm font-medium text-gray-900">
-												{{ formatCurrency(suggestion.grand_total) }}
+												{{ formatCurrency(returnListAmount(suggestion)) }}
 											</p>
 											<p class="text-xs text-gray-400">
 												{{ formatDate(suggestion.posting_date) }}
@@ -219,7 +219,7 @@
 								<!-- Invoice Info (Start Side) -->
 								<div class="flex-1 min-w-0">
 									<div class="flex items-center gap-2 flex-wrap">
-										<h4 class="text-sm font-bold text-gray-900">
+										<h4 class="text-sm font-bold text-gray-900" dir="ltr">
 											{{ invoice.name }}
 										</h4>
 										<span
@@ -232,9 +232,12 @@
 										</span>
 									</div>
 									<p class="text-xs text-gray-600 mt-1 text-start">
-										{{ invoice.customer_name }}
+										<span dir="auto">{{ invoice.customer_name }}</span>
 										<span v-if="invoice.contact_mobile" class="text-gray-400">
-											• {{ invoice.contact_mobile }}</span
+											•
+											<span dir="ltr">{{
+												invoice.contact_mobile
+											}}</span></span
 										>
 									</p>
 									<p class="text-xs text-gray-500 text-start">
@@ -244,7 +247,7 @@
 								<!-- Amount (End Side) -->
 								<div class="text-end flex-shrink-0">
 									<p class="text-sm font-bold text-gray-900">
-										{{ formatCurrency(invoice.grand_total) }}
+										{{ formatCurrency(returnListAmount(invoice)) }}
 									</p>
 								</div>
 							</div>
@@ -300,14 +303,21 @@
 								>
 									<FeatherIcon name="file-text" class="w-8 h-8 text-gray-400" />
 								</div>
+								<!-- Before any search: nothing recent to return, point to search -->
 								<p class="text-sm font-medium text-gray-900 mb-1 text-center">
-									{{ __("No invoices found") }}
+									{{
+										invoiceListFilter.trim()
+											? __("No invoices found")
+											: __("No recent invoices to return")
+									}}
 								</p>
 								<p class="text-xs text-gray-500 text-center">
 									{{
-										__(
-											"Try a different search term or check the invoice number"
-										)
+										invoiceListFilter.trim()
+											? __(
+													"Try a different search term or check the invoice number"
+											  )
+											: __("Type an invoice number to search all invoices")
 									}}
 								</p>
 							</template>
@@ -559,7 +569,7 @@
 										<span
 											v-if="item.discount_per_unit > 0"
 											class="inline-flex items-center px-1 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-700"
-											>−{{ formatCurrency(item.discount_per_unit) }}</span
+											>−{{ perUnitLabel(formatCurrency(item.discount_per_unit), item.uom) }}</span
 										>
 										<span
 											v-if="
@@ -568,14 +578,14 @@
 											class="inline-flex items-center px-1 py-0.5 rounded-full text-xs font-medium bg-orange-100 text-orange-700"
 											>{{
 												__("incl. {0} tax", [
-													formatCurrency(item.tax_per_unit),
+													perUnitLabel(formatCurrency(item.tax_per_unit), item.uom),
 												])
 											}}</span
 										>
 										<span
 											v-else-if="item.tax_per_unit > 0"
 											class="inline-flex items-center px-1 py-0.5 rounded-full text-xs font-medium bg-orange-100 text-orange-700"
-											>+{{ formatCurrency(item.tax_per_unit) }}</span
+											>+{{ perUnitLabel(formatCurrency(item.tax_per_unit), item.uom) }}</span
 										>
 									</p>
 								</div>
@@ -686,7 +696,7 @@
 												v-if="item.discount_per_unit > 0"
 												class="inline-flex items-center px-1 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-700"
 												>−{{
-													formatCurrency(item.discount_per_unit)
+													perUnitLabel(formatCurrency(item.discount_per_unit), item.uom)
 												}}</span
 											>
 											<span
@@ -697,14 +707,14 @@
 												class="inline-flex items-center px-1 py-0.5 rounded-full text-xs font-medium bg-orange-100 text-orange-700"
 												>{{
 													__("incl. {0} tax", [
-														formatCurrency(item.tax_per_unit),
+														perUnitLabel(formatCurrency(item.tax_per_unit), item.uom),
 													])
 												}}</span
 											>
 											<span
 												v-else-if="item.tax_per_unit > 0"
 												class="inline-flex items-center px-1 py-0.5 rounded-full text-xs font-medium bg-orange-100 text-orange-700"
-												>+{{ formatCurrency(item.tax_per_unit) }}</span
+												>+{{ perUnitLabel(formatCurrency(item.tax_per_unit), item.uom) }}</span
 											>
 										</p>
 									</div>
@@ -940,7 +950,7 @@
 								}}</span>
 								<span class="font-bold text-gray-900">{{
 									formatCurrency(
-										isPartiallyPaid ? maxRefundableAmount : returnTotal
+										maxRefundableAmount
 									)
 								}}</span>
 							</div>
@@ -951,9 +961,7 @@
 										'font-bold',
 										Math.abs(
 											totalPaymentAmount -
-												(isPartiallyPaid
-													? maxRefundableAmount
-													: returnTotal)
+												maxRefundableAmount
 										) < 0.01
 											? 'text-green-600'
 											: 'text-red-600',
@@ -966,7 +974,7 @@
 								v-if="
 									Math.abs(
 										totalPaymentAmount -
-											(isPartiallyPaid ? maxRefundableAmount : returnTotal)
+											maxRefundableAmount
 									) >= 0.01
 								"
 								class="mt-2 text-xs text-amber-600 text-start"
@@ -1179,6 +1187,9 @@
 </template>
 
 <script setup>
+import { perUnitLabel, returnListAmount } from "@/utils/returnDisplay";
+import { useAuthorization } from "@/composables/useAuthorization";
+import { isAuthorizationError } from "@/utils/authorizationError";
 import { useOfflineStatus } from "@/composables/useOfflineStatus";
 import { useToast } from "@/composables/useToast";
 import { getPaymentIcon } from "@/utils/payment";
@@ -1189,11 +1200,25 @@ import {
 	roundCurrency,
 } from "@/utils/currency";
 import { getInvoiceStatusColor } from "@/utils/invoice";
+import {
+	capRefund,
+	emptiesOriginal,
+	returnRefundAmount,
+	refundWeight,
+	splitRefund,
+} from "@/utils/returnRefund";
 import { Button, Dialog, FeatherIcon, createResource } from "frappe-ui";
+import { createSubmitRequestTracker, existingSaleMismatch } from "@/utils/submitRequestId";
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 
 const { showSuccess, showError, showWarning } = useToast();
 const { isOffline } = useOfflineStatus();
+const { requireAuthorization } = useAuthorization();
+const authorizationToken = ref(null);
+const awaitingAuthorization = ref(false);
+// One key per return in progress: pressing "Create return" again (a double press, or a retry after
+// no answer) is answered with the return already made, never a second one.
+const returnRequests = createSubmitRequestTracker();
 
 // ============================================
 // Constants (hoisted for performance)
@@ -1328,7 +1353,19 @@ const loadPaymentMethodsResource = createResource({
 			// to validate and remap any foreign modes from cross-branch
 			// returns. See initializePaymentsFromInvoice() JSDoc for details.
 			if (originalInvoice.value) {
-				initializePaymentsFromInvoice();
+				if (refundPayments.value.length > 0) {
+					const defaultMode = paymentMethods.value[0]?.mode_of_payment || "";
+					const currentModes = new Set(
+						paymentMethods.value.map((m) => m.mode_of_payment)
+					);
+					refundPayments.value.forEach((payment) => {
+						if (!currentModes.has(payment.mode_of_payment)) {
+							payment.mode_of_payment = defaultMode;
+						}
+					});
+				} else {
+					initializePaymentsFromInvoice();
+				}
 			}
 		}
 	},
@@ -1370,12 +1407,20 @@ const fetchInvoiceResource = createResource({
 				name: data.return_against,
 				customer: data.customer,
 				customer_name: origInvoice.customer_name || data.customer_name,
+				// The status pill (D-R4-09 d)
+				status: origInvoice.status || "",
 				company: data.company,
 				posting_date: origInvoice.posting_date,
 				grand_total: origInvoice.grand_total,
 				paid_amount: origInvoice.paid_amount,
+				change_amount: origInvoice.change_amount,
 				outstanding_amount: origInvoice.outstanding_amount,
 				payments: origInvoice.payments || [],
+				// The return rounds as the original did (D-R2-16)
+				disable_rounded_total: origInvoice.disable_rounded_total,
+				smallest_currency_fraction_value: origInvoice.smallest_currency_fraction_value,
+				// Cash still refundable on it after earlier returns (Ruling 147)
+				refundable_cash: origInvoice.refundable_cash,
 				docstatus: 1, // Already validated by backend
 				is_return: 0,
 			};
@@ -1444,10 +1489,10 @@ const createReturnResource = createResource({
 			doctype: "Sales Invoice",
 			pos_profile: props.posProfile,
 			posa_pos_opening_shift: props.posOpeningShift,
-			customer: baseDoc.customer || originalInvoice.value.customer,
-			company: baseDoc.company || originalInvoice.value.company,
+			customer: baseDoc.customer || originalInvoice.value?.customer,
+			company: baseDoc.company || originalInvoice.value?.company,
 			is_return: 1,
-			return_against: baseDoc.return_against || originalInvoice.value.name,
+			return_against: baseDoc.return_against || originalInvoice.value?.name,
 			// Setting to 0 ensures GL entries point to original invoice,
 			// which reduces its outstanding amount and updates its status
 			update_outstanding_for_self: 0,
@@ -1471,25 +1516,33 @@ const createReturnResource = createResource({
 				conversion_factor: item.conversion_factor || 1,
 				// Link to original invoice item row for accurate return tracking in ERPNext
 				sales_invoice_item: item.name,
+				// Preserve item-level sales person for commission reversal
+				sales_person: item.sales_person || null,
 			})),
 			// Flag to indicate return amount should be added to customer credit balance
 			add_to_customer_balance: addToCustomerCredit.value,
-			// Payment amounts are negative for refunds
+			// A refund is sent as the positive amount handed back; the invoice controller stores it with the return's sign
 			// If addToCustomerCredit is true, send empty payments array so outstanding stays negative
 			// This negative outstanding becomes customer credit balance
 			payments: addToCustomerCredit.value
 				? []
 				: refundPayments.value.map((payment) => ({
 						mode_of_payment: payment.mode_of_payment,
-						amount: -Math.abs(payment.amount),
+						amount: Math.abs(payment.amount),
 				  })),
-			remarks: returnReason.value || __("Return against {0}", [originalInvoice.value.name]),
+			remarks: returnReason.value || __("Return against {0}", [originalInvoice.value?.name]),
+			authorization_token: authorizationToken.value,
 		};
+
+		// The key identifies the return itself. The authorization grant is new on every attempt and
+		// is not part of it.
+		const { authorization_token: _grant, ...returnPayload } = invoiceData;
+		const requestId = returnRequests.idFor(returnPayload);
 
 		// Return in the correct format: invoice as JSON string
 		return {
 			invoice: JSON.stringify(invoiceData),
-			data: JSON.stringify({}),
+			data: JSON.stringify({ client_request_id: requestId }),
 		};
 	},
 	auto: false,
@@ -1501,8 +1554,20 @@ const createReturnResource = createResource({
 		return data;
 	},
 	onSuccess(data) {
-		submitError.value = "";
 		isSubmitting.value = false;
+		// An edited return that meets the earlier one made under the same key: do not report this
+		// one as done when the other is a different return.
+		if (existingSaleMismatch(data, returnTotal.value, returnRequests.edited())) {
+			const message = __(
+				"Return {0} was already created from an earlier attempt, with a different total. Check Invoice History before creating another return.",
+				[data.name]
+			);
+			submitError.value = message;
+			openErrorDialog(message);
+			return;
+		}
+		submitError.value = "";
+		returnRequests.reset();
 		emit("return-created", data);
 
 		// Reload the invoice list to remove fully returned invoices
@@ -1599,14 +1664,16 @@ const filteredReturnItems = computed(() => {
 
 const hasOpenShift = computed(() => Boolean(props.posOpeningShift));
 
-// Use rate_with_tax (includes tax) for accurate refund calculation
+// Use rate_with_tax (includes tax) for accurate refund calculation, rounded as
+// the server rounds the return (D-R2-16): what the customer gets back
 const returnTotal = computed(() =>
-	roundCurrency(
+	returnRefundAmount(
 		selectedItems.value.reduce(
 			(sum, item) =>
 				sum + roundCurrency(item.return_qty * (item.rate_with_tax || item.rate)),
 			0
-		)
+		),
+		originalInvoice.value
 	)
 );
 
@@ -1616,13 +1683,20 @@ const totalPaymentAmount = computed(() =>
 	)
 );
 
+// The refund due: never more than is still refundable on the original (Ruling 147)
 const maxRefundableAmount = computed(() => {
 	if (!originalInvoice.value) return 0;
-	if (!isPartiallyPaid.value && !isOriginalCreditSale.value) return returnTotal.value;
+	const refundable = originalInvoice.value.refundable_cash;
+	// Everything left of a fully paid original: the paid remainder (Ruling 151)
+	if (!isPartiallyPaid.value && !isOriginalCreditSale.value)
+		return capRefund(returnTotal.value, refundable, emptiesOriginal(returnItems.value));
 
 	const grandTotal = Math.abs(originalInvoice.value.grand_total) || 1;
 	const returnRatio = returnTotal.value / grandTotal;
-	return roundCurrency(Math.min(returnTotal.value, originalPaidAmount.value * returnRatio));
+	return capRefund(
+		roundCurrency(Math.min(returnTotal.value, originalPaidAmount.value * returnRatio)),
+		refundable
+	);
 });
 
 // Amount that goes toward credit balance (for partially paid invoices)
@@ -1638,7 +1712,7 @@ const summaryRefundLabel = computed(() =>
 	showPartialBreakdown.value ? "Cash Refund:" : "Refund Amount:"
 );
 const summaryRefundAmount = computed(() =>
-	showPartialBreakdown.value ? maxRefundableAmount.value : returnTotal.value
+	maxRefundableAmount.value
 );
 
 // Cache RTL direction check (only needs to run once per session)
@@ -1669,7 +1743,9 @@ const canCreateReturn = computed(() => {
 	const hasValidPayments = payments.every(
 		(payment) => payment.mode_of_payment && payment.amount > 0
 	);
-	return hasValidPayments && Math.abs(totalPaymentAmount.value - returnTotal.value) < 0.01;
+	return (
+		hasValidPayments && Math.abs(totalPaymentAmount.value - maxRefundableAmount.value) < 0.01
+	);
 });
 
 // Shared filter function to avoid duplicate code
@@ -1728,14 +1804,33 @@ watch(normalizedSearchTerm, (searchTerm) => {
 	}, SEARCH_DEBOUNCE_MS);
 });
 
-// Auto-populate payment amount when return total changes (single payment only)
+// Auto-populate payment amounts when return total changes: a single row takes it
+// all, rows from the original invoice share it as the customer paid
 watch(returnTotal, (newTotal) => {
-	if (!returnModal.visible || !showDialog.value || isOriginalCreditSale.value) return;
-	if (refundPayments.value.length !== 1 || newTotal <= 0) return;
+	if (
+		!returnModal.visible ||
+		!showDialog.value ||
+		isOriginalCreditSale.value ||
+		addToCustomerCredit.value
+	)
+		return;
+	if (!refundPayments.value.length) return;
+	const rows = refundPayments.value;
+	if (newTotal <= 0) {
+		rows.forEach((row) => {
+			row.amount = 0;
+		});
+		return;
+	}
+	if (rows.length > 1 && !rows.some((row) => row.weight > 0)) return;
 
-	refundPayments.value[0].amount = isPartiallyPaid.value
-		? roundCurrency(maxRefundableAmount.value)
-		: newTotal;
+	const refund = maxRefundableAmount.value;
+	splitRefund(
+		refund,
+		rows.map((row) => row.weight || 0)
+	).forEach((amount, index) => {
+		rows[index].amount = amount;
+	});
 });
 
 // Methods
@@ -1830,8 +1925,14 @@ function initializePaymentsFromInvoice() {
 
 	const defaultMode = paymentMethods.value[0]?.mode_of_payment || "";
 
-	const invoicePayments = originalInvoice.value?.payments;
-	if (invoicePayments?.length) {
+	const invoicePayments = (originalInvoice.value?.payments || []).filter(
+		(payment) => Math.abs(Number(payment.amount) || 0) > 0
+	);
+	const targetRefundAmount = isPartiallyPaid.value
+		? roundCurrency(maxRefundableAmount.value)
+		: roundCurrency(returnTotal.value);
+
+	if (invoicePayments.length) {
 		// Only remap when paymentMethods are loaded. When null (not yet loaded),
 		// the backend has already remapped via _remap_foreign_payment_modes,
 		// so the modes are safe to use as-is.
@@ -1844,13 +1945,20 @@ function initializePaymentsFromInvoice() {
 				currentModes && !currentModes.has(payment.mode_of_payment)
 					? defaultMode
 					: payment.mode_of_payment,
-			amount: isPartiallyPaid.value ? 0 : Math.abs(payment.amount),
+			amount:
+				invoicePayments.length === 1
+					? targetRefundAmount
+					: isPartiallyPaid.value
+						? 0
+						: roundCurrency(Math.abs(payment.amount)),
+			// What this mode still has to refund: its share of the refund (D-R3-03)
+			weight: refundWeight(payment),
 		}));
 	} else {
 		refundPayments.value = [
 			{
 				mode_of_payment: defaultMode,
-				amount: 0,
+				amount: targetRefundAmount,
 			},
 		];
 	}
@@ -1980,7 +2088,7 @@ function handleKeyboardShortcuts(event) {
 		event.preventDefault();
 		handleCreateReturn();
 	}
-	if (event.key === "Escape") closeReturnModal();
+	if (event.key === "Escape" && !awaitingAuthorization.value) closeReturnModal();
 }
 
 function incrementReturnQuantity(item) {
@@ -1996,7 +2104,9 @@ function decrementReturnQuantity(item) {
 }
 
 async function handleCreateReturn() {
-	if (!canCreateReturn.value || isSubmitting.value) return;
+	// awaitingAuthorization: a second press while the manager's approval is open would start a
+	// second approval and a second return
+	if (!canCreateReturn.value || isSubmitting.value || awaitingAuthorization.value) return;
 	if (!hasOpenShift.value) {
 		const message = __("Open a shift before creating a return invoice.");
 		submitError.value = message;
@@ -2009,28 +2119,89 @@ async function handleCreateReturn() {
 	}
 
 	submitError.value = "";
+
+	const returnAgainst = preparedReturnDoc.value?.return_against || originalInvoice.value?.name;
+	const action = returnAgainst ? "Sales Invoice Return" : "Sales Return Without Invoice";
+
+	authorizationToken.value = null;
+	awaitingAuthorization.value = true;
+	let grant;
+	try {
+		grant = await requireAuthorization(action, {
+			pos_profile: props.posProfile,
+			return_against: returnAgainst,
+			customer: preparedReturnDoc.value?.customer || originalInvoice.value?.customer,
+			amount: returnTotal.value,
+		});
+	} finally {
+		awaitingAuthorization.value = false;
+	}
+
+	if (!grant) return;
+
+	if (!originalInvoice.value) {
+		openErrorDialog(
+			__("This return was closed before authorization completed. Please start again.")
+		);
+		return;
+	}
+
+	authorizationToken.value = grant.grant_token || null;
 	isSubmitting.value = true;
 
 	try {
-		const result = await createReturnResource.submit();
-
-		// Check if result contains an error (HTTP 417 might return error in response body)
-		if (result && result.exc) {
-			throw result;
-		}
+		await submitReturnOnce();
 	} catch (error) {
-		console.error("Caught error in handleCreateReturn:", error);
+		let failure = error;
+
+		if (isAuthorizationError(failure) && !authorizationToken.value) {
+			try {
+				const retryGrant = await requireAuthorization(
+					action,
+					{
+						pos_profile: props.posProfile,
+						return_against: returnAgainst,
+						customer:
+							preparedReturnDoc.value?.customer || originalInvoice.value?.customer,
+						amount: returnTotal.value,
+					},
+					{ force: true }
+				);
+
+				if (!retryGrant) return;
+				if (retryGrant.grant_token) {
+					authorizationToken.value = retryGrant.grant_token;
+					await submitReturnOnce();
+					return;
+				}
+			} catch (retryError) {
+				failure = retryError;
+			}
+		}
+
+		console.error("Caught error in handleCreateReturn:", failure);
 		if (!submitError.value) {
-			const errorMsg = extractErrorMessage(error);
+			const errorMsg = extractErrorMessage(failure);
 			submitError.value = errorMsg;
 			openErrorDialog(errorMsg);
 		}
 	} finally {
 		isSubmitting.value = false;
+		authorizationToken.value = null;
 	}
 }
 
+async function submitReturnOnce() {
+	const result = await createReturnResource.submit();
+
+	if (result && result.exc) {
+		throw result;
+	}
+	return result;
+}
+
 function resetForm() {
+	returnRequests.reset(); // a new return, a new key
 	// Reset invoice and return document state
 	originalInvoice.value = null;
 	preparedReturnDoc.value = null;
