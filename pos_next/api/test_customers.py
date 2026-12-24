@@ -4,7 +4,10 @@
 import unittest
 from unittest.mock import Mock, patch
 
+import frappe
+
 from pos_next.api.customers import (
+	_build_customer_search_branches,
 	_get_customer_assignment_context,
 	create_customer,
 	get_customers,
@@ -18,26 +21,61 @@ from pos_next.api.customers import (
 
 class TestCustomersAPI(unittest.TestCase):
 	@patch("pos_next.api.customers.frappe.logger")
-	@patch("pos_next.api.customers.frappe.get_all")
+	@patch("pos_next.api.customers.frappe.get_cached_doc", return_value=frappe._dict())
+	@patch("pos_next.api.customers.frappe.has_permission", return_value=True)
+	@patch("pos_next.api.customers.ensure_pos_user", return_value="cashier@example.com")
+	@patch("pos_next.api.customers.ensure_desk_user", return_value="cashier@example.com")
+	@patch("pos_next.api.customers.frappe.get_list")
 	@patch("pos_next.api.customers.frappe.db.rollback")
-	def test_get_customers_applies_search_term_filters(self, mock_db, mock_get_all, mock_logger):
+	def test_get_customers_applies_indexed_prefix_search_branches(
+		self,
+		mock_db,
+		mock_get_list,
+		_mock_desk,
+		_mock_pos_user,
+		_mock_perm,
+		_mock_profile,
+		mock_logger,
+	):
 		mock_logger.return_value = Mock()
-		mock_get_all.return_value = []
+		mock_get_list.side_effect = [
+			[{"name": "CUST-1", "customer_name": "John Doe"}],
+			[{"name": "CUST-1", "customer_name": "John Doe"}, {"name": "john-2", "customer_name": "Alpha"}],
+			[],
+			[],
+		]
 
-		get_customers(search_term="john", limit=10)
+		result = get_customers(search_term="john", pos_profile="Main POS", limit=10)
 
-		mock_get_all.assert_called_once()
-		kwargs = mock_get_all.call_args.kwargs
-		self.assertEqual(kwargs["filters"], {"disabled": 0})
-		self.assertEqual(
-			kwargs["or_filters"],
-			[
-				["Customer", "name", "like", "%john%"],
-				["Customer", "customer_name", "like", "%john%"],
-				["Customer", "mobile_no", "like", "%john%"],
-				["Customer", "email_id", "like", "%john%"],
-			],
-		)
+		self.assertEqual(mock_get_list.call_count, 4)
+		called_fields = []
+		for call_obj in mock_get_list.call_args_list:
+			kwargs = call_obj.kwargs
+			self.assertNotIn("or_filters", kwargs)
+			self.assertEqual(kwargs["limit_page_length"], 10)
+			self.assertEqual(kwargs["filters"]["disabled"], 0)
+			like_keys = [k for k in kwargs["filters"] if k != "disabled"]
+			self.assertEqual(len(like_keys), 1)
+			field = like_keys[0]
+			self.assertEqual(kwargs["filters"][field], ["like", "john%"])
+			self.assertEqual(kwargs["order_by"], f"{field} asc")
+			called_fields.append(field)
+
+		self.assertEqual(called_fields, ["customer_name", "name", "email_id", "mobile_no"])
+		self.assertEqual([r["name"] for r in result], ["john-2", "CUST-1"])
+
+	def test_build_customer_search_branches_escapes_wildcards_and_expands_local_phones(self):
+		wild = _build_customer_search_branches("50%_off")
+		self.assertEqual(wild[0], ("customer_name", "50\\%\\_off%"))
+
+		email = _build_customer_search_branches("zainab@example.com")
+		self.assertEqual(email[0], ("email_id", "zainab@example.com%"))
+
+		phone = _build_customer_search_branches("٠٥٩٩٩٩٨٨٨٨", calling_code="966")
+		mobile_patterns = [pattern for field, pattern in phone if field == "mobile_no"]
+		self.assertIn("0599998888%", mobile_patterns)
+		self.assertIn("+966599998888%", mobile_patterns)
+		self.assertIn("+966-599998888%", mobile_patterns)
 
 	@patch("pos_next.api.customers.frappe.db.rollback")
 	def test_get_default_loyalty_program_from_settings_uses_explicit_pos_profile(self, mock_db):

@@ -988,7 +988,10 @@ const customerLocationResource = createResource({
 
 const customerDetailsResource = createResource({
 	url: "pos_next.api.customers.get_customer_details",
-	makeParams: () => ({ customer: editingCustomerName.value }),
+	makeParams: () => ({
+		customer: editingCustomerName.value,
+		pos_profile: props.posProfile,
+	}),
 	auto: false,
 	onSuccess: (data) => {
 		if (!data) return;
