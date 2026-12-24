@@ -385,6 +385,32 @@ class TestServerSidePricing(FrappeTestCase):
 					pos_settings_cache=self.strict_settings,
 				)
 
+	def test_coupon_based_transaction_rule_needs_its_own_coupon(self):
+		rule = frappe._dict(
+			name="TXN-COUPON-10",
+			company="Test Co",
+			rate_or_discount="Discount Percentage",
+			discount_percentage=10.0,
+			coupon_code_based=1,
+		)
+
+		def max_discount(coupon_code, coupon_rule):
+			doc = _make_invoice_doc(
+				[{"item_code": "ITEM-1", "qty": 1, "rate": 100.0}], coupon_code=coupon_code
+			)
+			with (
+				patch("pos_next.api.pricing.frappe.get_all", return_value=[rule]),
+				patch("pos_next.api.pricing.frappe.db.get_value", return_value=coupon_rule),
+			):
+				return pricing._max_transaction_pricing_rule_discount(
+					doc, subtotal=100.0, company="Test Co", posting_date="2026-11-24"
+				)
+
+		self.assertEqual(max_discount("OWN", "TXN-COUPON-10"), (10.0, 10.0))
+		self.assertEqual(max_discount("OTHER", "TXN-SOMETHING-ELSE"), (0.0, 0.0))
+		self.assertEqual(max_discount("NOT-A-COUPON", None), (0.0, 0.0))
+		self.assertEqual(max_discount(None, None), (0.0, 0.0))
+
 	def test_draft_pricing_matches_db_detects_step2_tampering(self):
 		existing = _make_invoice_doc([{"item_code": "ITEM-1", "uom": "Nos", "qty": 1, "rate": 80.0}])
 		unchanged = {

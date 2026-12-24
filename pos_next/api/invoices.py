@@ -23,7 +23,7 @@ from frappe.utils import (
 	round_based_on_smallest_currency_fraction,
 )
 
-from pos_next.api.pricing import enforce_server_side_pricing
+from pos_next.api.pricing import _max_transaction_pricing_rule_discount, get_offline_price_tolerance_pct
 from pos_next.api.security import ensure_desk_user, ensure_pos_user, is_pos_supervisor
 from pos_next.db_errors import is_lock_error, reraise_if_lock_error
 from pos_next.diagnostics import log_lock_failure
@@ -2339,9 +2339,15 @@ def _coupon_header_value(invoice_doc, bases) -> float:
 
 	pos_next's own coupon rule (``check_coupon_code`` + ``apply_coupon_discount``) on
 	the totals before the header. Coupon amounts are company currency. An invalid or
-	unknown coupon, or one whose check fails, gives 0.
+	unknown coupon, or one whose check fails, gives 0. An offline sale whose POS Settings
+	let it skip the coupon checks still gets the coupon's own value, and no more.
 	"""
-	from pos_next.pos_next.doctype.pos_coupon.pos_coupon import apply_coupon_discount, check_coupon_code
+	from pos_next.pos_next.doctype.pos_coupon.pos_coupon import (
+		apply_coupon_discount,
+		check_coupon_code,
+		offline_overshoot_allowed,
+		resolve_coupon_name,
+	)
 
 	code = invoice_doc.get("coupon_code")
 	conversion_rate = flt(invoice_doc.get("conversion_rate")) or 1
@@ -2350,10 +2356,18 @@ def _coupon_header_value(invoice_doc, bases) -> float:
 		check = check_coupon_code(
 			code, customer=invoice_doc.get("customer"), company=invoice_doc.get("company")
 		)
-		if not check.get("valid"):
+		coupon = check.get("coupon") if check.get("valid") else None
+		if (
+			not coupon
+			and invoice_doc.flags.pos_offline_sync
+			and offline_overshoot_allowed(invoice_doc.get("pos_profile"))
+		):
+			name = resolve_coupon_name(code)
+			coupon = frappe.get_doc("POS Coupon", name) if name else None
+		if not coupon:
 			return 0
 		value = apply_coupon_discount(
-			check["coupon"], bases["Grand Total"] * conversion_rate, bases["Net Total"] * conversion_rate
+			coupon, bases["Grand Total"] * conversion_rate, bases["Net Total"] * conversion_rate
 		)
 	except Exception as error:
 		# A failing check explains nothing; its own msgprint must not reach the cashier.
@@ -2420,6 +2434,36 @@ def _unexplained_header(invoice_doc, dates=(None,)) -> frappe._dict:
 	)
 
 
+def _offline_header_within_limits(invoice_doc, unexplained, settings, tolerance) -> bool:
+	"""Whether an offline sale's header discount is small enough to keep and log.
+
+	``offline_id`` comes from the client, so an offline sale is held to the same limits as an
+	online one, plus the offline price tolerance (``get_offline_price_tolerance_pct``) for
+	what changed between the sale and its sync. On top of what the server explains now, the
+	transaction rules valid on the posting date count, even a one-time rule used since.
+	"""
+	base = unexplained.bases.get(unexplained.apply_discount_on, unexplained.bases["Grand Total"])
+	allowed_pct = get_offline_price_tolerance_pct()
+	if cint(settings[FIELD_ALLOW_USER_TO_EDIT_ADDITIONAL_DISCOUNT]):
+		limit = flt(settings[FIELD_MAX_DISCOUNT_ALLOWED])
+		if limit <= 0:
+			return True
+		allowed_pct += limit
+	profile = invoice_doc.get("pos_profile")
+	_rule_pct, rule_amount = _max_transaction_pricing_rule_discount(
+		invoice_doc,
+		subtotal=sum(flt(row.qty) * flt(row.rate) for row in invoice_doc.get("items") or []),
+		company=invoice_doc.get("company"),
+		posting_date=invoice_doc.get("posting_date"),
+		customer=invoice_doc.get("customer"),
+		ignore_pricing_rule=cint(
+			profile and frappe.get_cached_value(DOCTYPE_POS_PROFILE, profile, "ignore_pricing_rule")
+		),
+	)
+	explained = max(unexplained.explained, rule_amount)
+	return unexplained.header - explained <= base * allowed_pct / 100 + tolerance
+
+
 def _check_header_discount(
 	invoice_doc, offline_sync=False, paid_draft_header=None, paid_draft_rates=None
 ) -> None:
@@ -2437,7 +2481,8 @@ def _check_header_discount(
 	total before the header it applies to (``apply_discount_on``), separately from
 	the line cap. Tolerance: one unit of the currency precision.
 
-	An unexplained header refuses the save, except on an offline sync, or when a
+	An unexplained header refuses the save, except on an offline sync that stays within
+	the same limits plus the offline tolerance (``_offline_header_within_limits``), or when a
 	stored paid draft already held a header no smaller, as an amount and as a share
 	of the total before it (Ruling 90), on the same rows at rates no lower (Ruling
 	100): then it is kept and logged. When the offers could not be evaluated, the
@@ -2466,10 +2511,14 @@ def _check_header_discount(
 	used = _offline_safe(
 		offline_sync, invoice_doc, lambda: None, _used_one_time_transaction_rule, invoice_doc
 	) or _offline_safe(offline_sync, invoice_doc, lambda: None, _used_one_time_item_in_cart, invoice_doc)
+	settings = _discount_settings(invoice_doc.get("pos_profile"))
+	offline_kept = offline_sync and _offline_header_within_limits(
+		invoice_doc, unexplained, settings, tolerance
+	)
 	if used:
 		# No manual header re-gives a cart offer this customer already used (Ruling 113).
 		problem = _one_time_used_message(used)
-		if not offline_sync:
+		if not offline_kept:
 			_refuse(problem, UNEXPLAINED_DISCOUNT_LOG_TITLE)
 		reference = invoice_doc.name or invoice_doc.get("offline_id") or "new"
 		log_error_without_telemetry(UNEXPLAINED_DISCOUNT_LOG_TITLE, f"Invoice {reference}: {problem}")
@@ -2480,7 +2529,6 @@ def _check_header_discount(
 		if explained > tolerance
 		else _("no coupon or offer gives it")
 	)
-	settings = _discount_settings(invoice_doc.get("pos_profile"))
 	base = bases.get(apply_discount_on, bases["Grand Total"])
 	limit = flt(settings[FIELD_MAX_DISCOUNT_ALLOWED])
 	if not cint(settings[FIELD_ALLOW_USER_TO_EDIT_ADDITIONAL_DISCOUNT]):
@@ -2505,7 +2553,7 @@ def _check_header_discount(
 		problem = _(
 			"Invoice discount {0} could not be checked against the offers. Try again in a moment."
 		).format(flt(header, precision))
-	if offline_sync or _keeps_held_header(invoice_doc, paid_draft_header, paid_draft_rates):
+	if offline_kept or _keeps_held_header(invoice_doc, paid_draft_header, paid_draft_rates):
 		reference = invoice_doc.name or invoice_doc.get("offline_id") or "new"
 		log_error_without_telemetry(UNEXPLAINED_DISCOUNT_LOG_TITLE, f"Invoice {reference}: {problem}")
 		return

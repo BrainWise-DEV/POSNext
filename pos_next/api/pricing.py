@@ -272,6 +272,17 @@ def _max_pricing_rule_discount_amount(
 	return min(total_discount, server_price_list_rate)
 
 
+def _coupon_pricing_rules(coupon_code: str | None) -> set[str]:
+	"""Names of the Pricing Rules that ``coupon_code`` itself unlocks."""
+	if not coupon_code:
+		return set()
+	rules = {
+		frappe.db.get_value("Coupon Code", coupon_code, "pricing_rule"),
+		frappe.db.get_value("POS Coupon", {"coupon_code": coupon_code}, "pricing_rule"),
+	}
+	return {rule for rule in rules if rule}
+
+
 def _max_transaction_pricing_rule_discount(
 	invoice_doc,
 	subtotal: float,
@@ -340,6 +351,14 @@ def _max_transaction_pricing_rule_discount(
 				customer_meta = frappe._dict()
 		return customer_meta
 
+	coupon_rules = None
+
+	def _get_coupon_rules():
+		nonlocal coupon_rules
+		if coupon_rules is None:
+			coupon_rules = _coupon_pricing_rules(invoice_coupon)
+		return coupon_rules
+
 	max_pct = 0.0
 	max_amt = 0.0
 	for rule in rules:
@@ -349,7 +368,7 @@ def _max_transaction_pricing_rule_discount(
 			continue
 		if rule.get("valid_upto") and getdate(rule.valid_upto) < ref_date:
 			continue
-		if cint(rule.get("coupon_code_based")) and not invoice_coupon:
+		if cint(rule.get("coupon_code_based")) and rule.get("name") not in _get_coupon_rules():
 			continue
 
 		applicable_for = rule.get("applicable_for")
@@ -438,10 +457,10 @@ def _has_active_friends_and_family_discount(pos_profile: str | None, customer: s
 	if not pos_profile or not customer:
 		return 0.0
 	try:
+		# Looked up by path: this app must not import posnext_promotions
 		check_customer_eligibility = frappe.get_attr(
 			"posnext_promotions.promotions.friends_and_family.check_customer_eligibility"
 		)
-
 		res = check_customer_eligibility(customer=customer, pos_profile=pos_profile)
 		if isinstance(res, dict) and res.get("eligible"):
 			return max(0.0, min(flt(res.get("discount_percentage")), 100.0))
@@ -734,31 +753,80 @@ def enforce_server_side_pricing(
 		else:
 			covered_by_txn_rule = max_txn_amt > 0 and add_disc_amt <= max_txn_amt + PRICE_ROUNDING_EPSILON
 
-		if (
-			not allow_additional_discount
-			and not has_valid_coupon
-			and not covered_by_txn_rule
-			and not is_offline_sync
+		if covered_by_txn_rule:
+			return
+
+		effective_pct = (
+			add_disc_pct if add_disc_pct > 0 else ((add_disc_amt / subtotal) * 100.0 if subtotal > 0 else 0.0)
+		)
+		if allow_additional_discount and (
+			max_discount_allowed <= 0 or effective_pct <= max_discount_allowed + 0.01
 		):
+			return
+
+		if has_valid_coupon:
+			# How much the coupon covers depends on the taxes, which are not on the invoice yet:
+			# the caller finishes this check with enforce_coupon_header_discount().
+			beyond_coupon_pct = offline_tolerance_pct + (
+				max_discount_allowed if allow_additional_discount else 0.0
+			)
+			invoice_doc.flags.pos_coupon_must_cover_discount = True
+			invoice_doc.flags.pos_discount_beyond_coupon = subtotal * beyond_coupon_pct / 100.0
+			return
+
+		if allow_additional_discount:
 			frappe.throw(
-				_("Additional invoice discount is not allowed for this POS Profile"),
+				_("Additional discount ({0}%) exceeds maximum allowed discount ({1}%)").format(
+					round(effective_pct, 2), max_discount_allowed
+				),
 				frappe.ValidationError,
 			)
-		if (
-			allow_additional_discount
-			and max_discount_allowed > 0
-			and not has_valid_coupon
-			and not covered_by_txn_rule
-		):
-			effective_pct = (
-				add_disc_pct
-				if add_disc_pct > 0
-				else ((add_disc_amt / subtotal) * 100.0 if subtotal > 0 else 0.0)
+		# offline_id comes from the client, so an offline sale only gets the bounded price tolerance
+		if is_offline_sync and effective_pct <= offline_tolerance_pct + 0.01:
+			frappe.logger().warning(
+				f"Offline sync invoice discount accepted: {effective_pct:.2f}% of {subtotal}"
 			)
-			if effective_pct > max_discount_allowed + 0.01:
-				frappe.throw(
-					_("Additional discount ({0}%) exceeds maximum allowed discount ({1}%)").format(
-						round(effective_pct, 2), max_discount_allowed
-					),
-					frappe.ValidationError,
-				)
+			return
+		frappe.throw(
+			_("Additional invoice discount is not allowed for this POS Profile"),
+			frappe.ValidationError,
+		)
+
+
+def enforce_coupon_header_discount(invoice_doc, coupon) -> None:
+	"""Refuse an invoice-level discount larger than ``coupon`` grants.
+
+	``flags.pos_discount_beyond_coupon`` is what the sale may have on top of it: the cashier's own
+	allowance and, for an offline sale, the price tolerance.
+
+	Call it once the invoice has its taxes: a "Grand Total" coupon also discounts the tax.
+	"""
+	from pos_next.pos_next.doctype.pos_coupon.pos_coupon import apply_coupon_discount
+
+	# Totals before any invoice-level discount, worked out on a copy
+	undiscounted = frappe.get_doc(invoice_doc.as_dict())
+	undiscounted.additional_discount_percentage = 0
+	undiscounted.discount_amount = 0
+	undiscounted.calculate_taxes_and_totals()
+
+	granted = apply_coupon_discount(coupon, undiscounted.grand_total, undiscounted.net_total)
+	allowed = flt(granted.get("discount")) + flt(invoice_doc.flags.get("pos_discount_beyond_coupon"))
+
+	discount_pct = flt(invoice_doc.get("additional_discount_percentage"))
+	if discount_pct > 0:
+		# ERPNext works the amount out from the percentage
+		on_net_total = invoice_doc.get("apply_discount_on") == "Net Total"
+		base = undiscounted.net_total if on_net_total else undiscounted.grand_total
+		claimed = flt(base) * discount_pct / 100.0
+	else:
+		claimed = flt(invoice_doc.get("discount_amount"))
+
+	# The till rounds every line, so its base can differ by a cent or so per line
+	tolerance = PRICE_ROUNDING_EPSILON * max(1, len(invoice_doc.get("items") or []))
+	if claimed > allowed + tolerance:
+		frappe.throw(
+			_(
+				"Coupon {0} allows a discount of at most {1} on this invoice. Remove the coupon and apply it again."
+			).format(coupon.coupon_code, round(allowed, 2)),
+			frappe.ValidationError,
+		)

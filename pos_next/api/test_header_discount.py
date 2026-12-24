@@ -7,8 +7,8 @@ After totals, ``discount_amount`` must be explained by the invoice's coupon
 (promotions' cap when installed, else pos_next's POS Coupon value), by a
 transaction offer the server evaluates, or by a manual invoice discount the POS
 Settings permit (Allow Additional Discount, capped by Max Discount Percentage
-Allowed on the total before the header). Online: refused; offline sync or a header
-a paid draft already held: logged.
+Allowed on the total before the header). Online: refused; an offline sync within the
+offline tolerance, or a header a paid draft already held: logged.
 
 Runs on a dev site with:
 	bench --site nexus.local execute pos_next.dev_tests.run \
@@ -237,6 +237,17 @@ class TestHeaderDiscount(DiscountEnforcementCase):
 		new_logs = self._logs() - before
 		self.assertEqual(len(new_logs), 1)
 		self.assertIn(NOT_ALLOWED, frappe.db.get_value("Error Log", new_logs.pop(), "error"))
+
+	def test_offline_header_beyond_the_tolerance_refused(self):
+		"""offline_id comes from the client: it does not switch the limit off (15% by default)."""
+		payload = dict(
+			self._header_payload(20),
+			payments=[{"mode_of_payment": self.ctx.mode_of_payment, "amount": PRICE - 20}],
+			offline_id=f"{HEADER_PREFIX}OFFLINE_{frappe.generate_hash(length=10)}",
+		)
+		with self.assertRaises(frappe.ValidationError) as caught:
+			invoices.submit_invoice(invoice=json.dumps(payload), data=json.dumps({}))
+		self.assertIn(NOT_ALLOWED, str(caught.exception))
 
 	def test_paid_draft_keeps_only_the_header_it_held(self):
 		"""A paid draft saved with the header allowed is re-submitted after it was turned off."""

@@ -2352,3 +2352,4 @@ For {0},مقابل {0},
 "You can only delete your own draft invoices","يمكنك حذف فواتيرك المسودة فقط",""
 "You can only modify or submit your own draft invoices","يمكنك تعديل أو اعتماد فواتيرك المسودة فقط",""
 "You don't have permission to update POS Settings","ليس لديك إذن لتعديل إعدادات نقطة البيع",""
+"Coupon {0} allows a discount of at most {1} on this invoice. Remove the coupon and apply it again.","القسيمة {0} تسمح بخصم لا يتجاوز {1} على هذه الفاتورة. أزل القسيمة ثم طبّقها مرة أخرى.",""
