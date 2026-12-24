@@ -2915,7 +2915,7 @@ def _keeps_held_header(invoice_doc, held, held_rates) -> bool:
 	return header <= flt(held[0]) + tolerance and header <= flt(held[1]) * base + tolerance
 
 
-def _apply_pos_sales_team(invoice_doc, sales_team_data=None, pos_profile=None):
+def _apply_pos_sales_team(invoice_doc, sales_team_data=None, pos_profile=None, *, skip_coverage_check=False):
 	"""
 	Resolve item-level + invoice-level Sales Persons into Sales Invoice.sales_team.
 
@@ -2978,11 +2978,12 @@ def _apply_pos_sales_team(invoice_doc, sales_team_data=None, pos_profile=None):
 			invoice_level = drop_missing_sales_persons(invoice_doc, invoice_level)
 			invoice_doc.flags.pos_allow_disabled_sales_persons = True
 		else:
-			validate_sales_person_coverage(
-				invoice_doc,
-				pos_profile=profile,
-				invoice_level_team=invoice_level,
-			)
+			if not skip_coverage_check:
+				validate_sales_person_coverage(
+					invoice_doc,
+					pos_profile=profile,
+					invoice_level_team=invoice_level,
+				)
 			validate_sales_person_assignments(
 				invoice_doc,
 				pos_profile=profile,
@@ -4166,6 +4167,7 @@ def _update_invoice(data: str | dict, offline_sync: bool = False, submitting: bo
 				invoice_doc,
 				sales_team_data=data.get("sales_team") if isinstance(data.get("sales_team"), list) else [],
 				pos_profile=pos_profile,
+				skip_coverage_check=not submitting,
 			)
 
 		# Save as draft
