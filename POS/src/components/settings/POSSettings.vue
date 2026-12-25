@@ -343,6 +343,15 @@
 										</div>
 									</div>
 
+									<div :class="warehouseSubsectionClasses.container">
+										<h4 class="text-sm font-semibold text-gray-900 mb-3">{{ __('Item Display') }}</h4>
+										<CheckboxField
+											v-model="settings.show_variants_as_items"
+											:label="__('Show Variants as Items')"
+											:description="__('Show individual variants with their own stock quantities instead of templates. When disabled, select a variant after opening its template. Save changes, then refresh the items list to apply.')"
+										/>
+									</div>
+
 									<!-- Background Stock Sync Settings -->
 									<div :class="stockSyncSubsectionClasses.container">
 										<div class="flex items-center gap-2 mb-4">
@@ -1220,6 +1229,7 @@ const settings = ref({
 	silent_print: 0,
 	print_multiple_sales_persons: 0,
 	allow_negative_stock: 0,
+	show_variants_as_items: 0,
 	tax_inclusive: 0,
 	cart_lifo: 0,
 });
@@ -1291,6 +1301,7 @@ const warehousesResource = createResource({
 
 // Track original allow_negative_stock value for detecting changes
 const originalAllowNegativeStock = ref(null);
+const originalShowVariantsAsItems = ref(0);
 
 const settingsResource = createResource({
 	url: "pos_next.pos_next.doctype.pos_settings.pos_settings.get_pos_settings",
@@ -1305,6 +1316,7 @@ const settingsResource = createResource({
 			settings.value.pos_profile = props.posProfile;
 			// Store original value
 			originalAllowNegativeStock.value = data.allow_negative_stock;
+			originalShowVariantsAsItems.value = Number(data.show_variants_as_items) || 0;
 			// Update event system snapshot
 			updateSettingsSnapshot(settings.value);
 		}
@@ -1410,6 +1422,7 @@ async function saveSettings() {
 	// Capture old settings for change detection
 	const oldSettings = {
 		...settings.value,
+		show_variants_as_items: originalShowVariantsAsItems.value,
 		warehouse: oldWarehouse, // Include warehouse in change detection
 	};
 
@@ -1429,6 +1442,7 @@ async function saveSettings() {
 			// Update original values after successful save
 			originalAllowNegativeStock.value = result.allow_negative_stock;
 			originalTaxInclusive.value = result.tax_inclusive;
+			originalShowVariantsAsItems.value = Number(result.show_variants_as_items) || 0;
 		}
 
 		// Update warehouse in POS Profile if changed
