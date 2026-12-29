@@ -3547,7 +3547,7 @@ def _validate_return_items(original_invoice_name, return_items, doctype="Sales I
 	ret_si = frappe.qb.DocType(doctype)
 	ret_item = frappe.qb.DocType(f"{doctype} Item")
 
-	returned_qty_data = (
+	returned_qty_query = (
 		frappe.qb.from_(ret_si)
 		.inner_join(ret_item)
 		.on(ret_item.parent == ret_si.name)
@@ -3562,7 +3562,12 @@ def _validate_return_items(original_invoice_name, return_items, doctype="Sales I
 			& (ret_si.is_return == 1)
 		)
 		.groupby(ret_item.item_code, getattr(ret_item, link_field))
-	).run(as_dict=True)
+	)
+	if lock and frappe.db.db_type == "mariadb":
+		returned_qty_data = _read_committed(returned_qty_query)
+	else:
+		# (Other databases read the latest committed data on every statement, once the row lock is held.)
+		returned_qty_data = returned_qty_query.run(as_dict=True)
 
 	return _check_return_quantities(
 		original_invoice_name,
@@ -3572,6 +3577,24 @@ def _validate_return_items(original_invoice_name, return_items, doctype="Sales I
 		link_field=link_field,
 		precision=_currency_precision(invoice_info.currency),
 	)
+
+
+def _read_committed(query):
+	"""Run a SELECT on a short-lived second connection: it sees everything committed so far.
+
+	Used only after the original invoice row is locked, so no other return of it can commit while
+	this runs. The connection takes no locks and holds none of this request's transaction.
+	"""
+	sql, params = query.walk()  # frappe's query builder: the statement and its bound values
+	connection = frappe.db.get_connection()
+	try:
+		connection.autocommit(True)
+		with connection.cursor() as cursor:
+			cursor.execute(sql, params)
+			columns = [column[0] for column in cursor.description]
+			return [frappe._dict(zip(columns, row)) for row in cursor.fetchall()]
+	finally:
+		connection.close()
 
 
 def _check_return_quantities(
