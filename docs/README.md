@@ -36,6 +36,11 @@ Welcome to the POS Next documentation directory. This folder contains comprehens
   - IndexedDB schema
   - Troubleshooting guide
 
+- **[OFFLINE_DATA_SYNC_REFACTORING_PLAN.md](OFFLINE_DATA_SYNC_REFACTORING_PLAN.md)** - Master-data loading and offline sync: investigation and refactoring plan (proposed)
+  - Measured problems with large catalogs
+  - Per-DocType sync strategy
+  - Target architecture, phases, risks, testing
+
 - **[PRICING_AND_SUBMISSION.md](PRICING_AND_SUBMISSION.md)** - Pricing and invoice submission flow
   - Rate vs Price List Rate concepts
   - Tax modes (inclusive/exclusive)
@@ -95,6 +100,7 @@ docs/
 ├── LOCALIZATION.md                  # Language settings user guide
 ├── OFFERS_AND_PROMOTIONS.md         # Offers and promotions system
 ├── OFFLINE_SYNC.md                  # Offline invoice sync system
+├── OFFLINE_DATA_SYNC_REFACTORING_PLAN.md # Master-data sync investigation and refactoring plan
 ├── PRICING_AND_SUBMISSION.md        # Pricing and invoice submission flow
 ├── STARTUP_SEQUENCE.md              # Application initialization flow
 ├── VERSION_CONTROL.md               # Comprehensive version control guide
