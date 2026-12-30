@@ -5,8 +5,11 @@ import frappe
 from frappe import _
 from frappe.utils import flt, get_datetime, time_diff_in_hours
 
+from pos_next.api.invoices import ONLINE_SUBMIT_KEY_PREFIX
+
 
 def execute(filters=None):
+	filters = filters or {}
 	columns = get_columns()
 	data = get_data(filters)
 	summary = get_summary(data)
@@ -137,13 +140,19 @@ def get_data(filters):
 
 def get_conditions(filters):
 	"""Build WHERE conditions"""
-	conditions = []
+	filters = filters or {}
+	# Draft-stage rows ("<checkout key>:d<n>", see update_invoice) and online submit keys (D-19)
+	# share the table; neither are offline syncs. The totals and chart are built from these rows.
+	conditions = [
+		"ois.offline_id NOT LIKE '%%:d%%'",
+		f"ois.offline_id NOT LIKE '{ONLINE_SUBMIT_KEY_PREFIX}%%'",
+	]
 
 	if filters.get("from_date"):
-		conditions.append("ois.synced_at >= %(from_date)s")
+		conditions.append("DATE(ois.synced_at) >= %(from_date)s")
 
 	if filters.get("to_date"):
-		conditions.append("ois.synced_at <= %(to_date)s")
+		conditions.append("DATE(ois.synced_at) <= %(to_date)s")
 
 	if filters.get("pos_profile"):
 		conditions.append("ois.pos_profile = %(pos_profile)s")

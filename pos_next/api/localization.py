@@ -3,6 +3,7 @@
 
 import frappe
 from frappe import translate
+from pos_next.api.security import ensure_desk_user
 
 
 @frappe.whitelist()
@@ -12,11 +13,19 @@ def get_app_translations():
 	This is a wrapper around frappe.translate.get_all_translations
 	since the original function is not whitelisted.
 
+	pos_next's own translations override other apps' for the same source string;
+	the site's Translation records still override both.
+
 	Returns:
 		dict: Translation dictionary {source: translated}
 	"""
+	ensure_desk_user()
 	lang = frappe.local.lang or "en"
-	return translate.get_all_translations(lang)
+	return {
+		**translate.get_all_translations(lang),
+		**translate.get_translations_from_apps(lang, ["pos_next"]),
+		**translate.get_user_translations(lang),
+	}
 
 
 @frappe.whitelist()
@@ -31,6 +40,7 @@ def get_user_language():
 	- User must be authenticated (not Guest)
 	"""
 	# Check if user is authenticated
+	ensure_desk_user()
 	if frappe.session.user == "Guest":
 		frappe.throw("Authentication required", frappe.AuthenticationError)
 
@@ -48,6 +58,7 @@ def get_allowed_locales():
 	Returns:
 		dict: List of allowed locale codes
 	"""
+	ensure_desk_user()
 	allowed = get_allowed_locales_from_settings()
 	return {"success": True, "locales": list(allowed)}
 
@@ -95,6 +106,7 @@ def change_user_language(locale):
 	- User must be enabled
 	"""
 	# Check if user is authenticated
+	ensure_desk_user()
 	if frappe.session.user == "Guest":
 		frappe.throw("Authentication required", frappe.AuthenticationError)
 

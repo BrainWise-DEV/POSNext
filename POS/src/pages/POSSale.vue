@@ -1,7 +1,15 @@
 <template>
+	<!--
+		No height: 100vh here. The page fills whatever the host leaves it (see the
+		flex chain in index.css), so chrome above POS — Frappe's navbar, a demo
+		countdown banner — shortens the page instead of pushing its bottom off the
+		screen. padding-bottom keeps POSFooter's fixed strip from sitting on top of
+		the cart's Checkout button; the footer publishes its own height, so this
+		follows if it is ever restyled.
+	-->
 	<div
-		class="flex flex-col bg-gray-50 overflow-x-hidden"
-		style="height: 100vh; max-height: 100vh"
+		class="flex flex-1 flex-col min-h-0 bg-gray-50 overflow-x-hidden"
+		style="padding-bottom: var(--pos-footer-h, 24px)"
 	>
 		<!-- Loading State -->
 		<LoadingSpinner v-if="uiStore.isLoading" />
@@ -18,7 +26,7 @@
 				:user-image="userImage"
 				:is-offline="offlineStore.isOffline"
 				:is-syncing="offlineStore.isSyncing"
-				:pending-invoices-count="offlineStore.pendingInvoicesCount"
+				:pending-invoices-count="offlineStore.totalPendingCount"
 				:is-any-dialog-open="uiStore.isAnyDialogOpen"
 				:cache-syncing="itemStore.cacheSyncing"
 				:cache-stats="itemStore.cacheStats"
@@ -100,6 +108,25 @@
 						<span>{{ __("Invoice History") }}</span>
 					</button>
 					<button
+						@click="navigateToShiftHistory"
+						class="w-full text-start px-4 py-2.5 text-sm text-gray-700 hover:bg-indigo-50 flex items-center gap-3 transition-colors"
+					>
+						<svg
+							class="w-5 h-5 text-indigo-600"
+							fill="none"
+							stroke="currentColor"
+							viewBox="0 0 24 24"
+						>
+							<path
+								stroke-linecap="round"
+								stroke-linejoin="round"
+								stroke-width="2"
+								d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4"
+							/>
+						</svg>
+						<span>{{ __("Shift History") }}</span>
+					</button>
+					<button
 						v-if="offlineStore.pendingInvoicesCount > 0"
 						@click="
 							uiStore.showOfflineInvoicesDialog = true;
@@ -128,7 +155,27 @@
 						</span>
 					</button>
 					<button
-						v-if="canAccessShiftActions"
+						v-if="canRecordPosExpense"
+						@click="openExpenseDialog"
+						class="w-full text-start px-4 py-2.5 text-sm text-gray-700 hover:bg-amber-50 flex items-center gap-3 transition-colors"
+					>
+						<svg
+							class="w-5 h-5 text-amber-600"
+							fill="none"
+							stroke="currentColor"
+							viewBox="0 0 24 24"
+						>
+							<path
+								stroke-linecap="round"
+								stroke-linejoin="round"
+								stroke-width="2"
+								d="M17 9V7a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2m2 4h10a2 2 0 002-2v-6a2 2 0 00-2-2H9a2 2 0 00-2 2v6a2 2 0 002 2zm7-5a2 2 0 11-4 0 2 2 0 014 0z"
+							/>
+						</svg>
+						<span>{{ __("POS Expense") }}</span>
+					</button>
+					<button
+						v-if="canAccessShiftActions && posSettingsStore.allowReturn"
 						@click="openReturnDialog"
 						class="w-full text-start px-4 py-2.5 text-sm text-gray-700 hover:bg-red-50 flex items-center gap-3 transition-colors"
 					>
@@ -212,14 +259,23 @@
 				</template>
 			</POSHeader>
 
+			<UnsettledCheckoutBanner
+				v-if="shiftStore.hasOpenShift"
+				:pos-profile="shiftStore.profileName"
+				:is-offline="offlineStore.isOffline"
+				:currency="shiftStore.profileCurrency"
+			/>
+
 			<!-- Main Content: Responsive Layout -->
 			<div
 				v-if="shiftStore.hasOpenShift"
-				class="flex-1 flex overflow-hidden relative"
-				style="max-height: calc(100vh - 60px - var(--header-height, 60px))"
+				class="flex-1 min-h-0 flex overflow-hidden relative"
 			>
 				<!-- Icon-Only Management Slider - Always Visible -->
-				<ManagementSlider @menu-clicked="handleManagementMenuClick" />
+				<ManagementSlider
+					:can-access-product-management="canAccessProductManagement"
+					@menu-clicked="handleManagementMenuClick"
+				/>
 
 				<!-- Main Content Container -->
 				<div
@@ -358,13 +414,16 @@
 							style="min-width: 300px; contain: layout style paint"
 						>
 							<InvoiceCart
+								ref="invoiceCartRef"
 								:items="cartStore.invoiceItems"
 								:customer="cartStore.customer"
 								:subtotal="cartStore.subtotal"
 								:tax-amount="cartStore.totalTax"
 								:discount-amount="cartStore.totalDiscount"
 								:grand-total="cartStore.grandTotal"
+								:rounding-adjustment="cartStore.paymentRoundingAdjustment"
 								:pos-profile="shiftStore.profileName"
+								:company="shiftStore.profileCompany"
 								:currency="shiftStore.profileCurrency"
 								:applied-offers="cartStore.appliedOffers"
 								:warehouses="profileWarehouses"
@@ -394,7 +453,10 @@
 								@show-drafts="openDraftDialog"
 								@show-history="openHistoryDialog"
 								@show-return="openReturnDialog"
+								@show-expense="openExpenseDialog"
+								:allow-pos-expense="canRecordPosExpense"
 								@close-shift="handleCloseShift"
+								@show-shift-history="navigateToShiftHistory"
 							/>
 						</div>
 					</keep-alive>
@@ -438,11 +500,7 @@
 			</div>
 
 			<!-- No Shift Placeholder -->
-			<div
-				v-else
-				class="flex-1 flex items-center justify-center bg-gray-50"
-				style="max-height: calc(100vh - 60px - var(--header-height, 60px))"
-			>
+			<div v-else class="flex-1 min-h-0 flex items-center justify-center bg-gray-50">
 				<div class="text-center">
 					<div
 						class="mx-auto flex items-center justify-center h-24 w-24 rounded-full bg-blue-100"
@@ -481,7 +539,8 @@
 			<!-- Payment Dialog -->
 			<PaymentDialog
 				v-model="uiStore.showPaymentDialog"
-				:grand-total="cartStore.grandTotal"
+				:grand-total="cartStore.paymentTotal"
+				:rounding-adjustment="cartStore.paymentRoundingAdjustment"
 				:subtotal="cartStore.subtotal"
 				:pos-profile="shiftStore.profileName"
 				:currency="shiftStore.profileCurrency"
@@ -544,11 +603,22 @@
 				@return-created="handleReturnCreated"
 			/>
 
+			<!-- POS Expense Dialog -->
+			<ExpenseDialog
+				v-model="uiStore.showExpenseDialog"
+				:pos-profile="shiftStore.profileName"
+				:pos-opening-shift="shiftStore.currentShift?.name"
+				:currency="shiftStore.companyCurrency"
+				:maximum-expense-amount="shiftStore.maximumExpenseAmount"
+				@expense-created="handleExpenseCreated"
+				@expense-cancelled="handleExpenseCancelled"
+			/>
+
 			<!-- Coupon Dialog -->
 			<CouponDialog
 				v-model="uiStore.showCouponDialog"
 				:subtotal="cartStore.subtotal"
-				:tax-amount="cartStore.totalTax"
+				:tax-amount="cartStore.lineTotalTax"
 				:grand-total="cartStore.grandTotal"
 				:items="cartStore.invoiceItems"
 				:pos-profile="shiftStore.profileName"
@@ -613,6 +683,13 @@
 				@return-created="handleReturnCreated"
 			/>
 
+			<!-- Shift History Dialog -->
+			<ShiftHistoryDialog
+				v-model="showShiftHistoryDialog"
+				:pos-profile="shiftStore.profileName"
+				:currency="shiftStore.profileCurrency"
+			/>
+
 			<!-- Offline Invoices Dialog -->
 			<OfflineInvoicesDialog
 				v-model="uiStore.showOfflineInvoicesDialog"
@@ -635,6 +712,7 @@
 				:customer="editCustomer"
 				@customer-created="handleCustomerCreated"
 				@customer-updated="handleCustomerUpdated"
+				@customer-verified="handleCustomerVerified"
 			/>
 
 			<!-- Promotion Management -->
@@ -644,6 +722,14 @@
 				:company="shiftStore.profileCompany"
 				:currency="shiftStore.profileCurrency"
 				@promotion-saved="handlePromotionSaved"
+			/>
+
+			<!-- Product Management -->
+			<ProductManagement
+				v-model="showProductManagement"
+				:pos-profile="shiftStore.profileName"
+				:company="shiftStore.profileCompany"
+				:currency="shiftStore.profileCurrency"
 			/>
 
 			<!-- POS Settings -->
@@ -683,6 +769,41 @@
 				:currency="shiftStore.profileCurrency"
 				@print-invoice="handlePrintInvoice"
 			/>
+
+			<!-- Payment-open re-check: the server total changed (Ruling 101) -->
+			<Dialog
+				v-model="showTotalChangedDialog"
+				:options="{ title: __('Invoice Total Changed'), size: 'sm' }"
+			>
+				<template #body-content>
+					<div class="py-3 space-y-2">
+						<p
+							v-if="paymentCheck.pendingChange.value?.message"
+							class="text-sm text-red-600"
+						>
+							{{ paymentCheck.pendingChange.value.message }}
+						</p>
+						<p class="text-sm text-gray-600">
+							{{
+								__("The invoice total is now {0} (was {1}). Continue to payment?", [
+									formatCurrency(paymentCheck.pendingChange.value?.total),
+									formatCurrency(paymentCheck.pendingChange.value?.previousTotal),
+								])
+							}}
+						</p>
+					</div>
+				</template>
+				<template #actions>
+					<div class="flex gap-2 w-full">
+						<Button class="flex-1" variant="subtle" @click="paymentCheck.cancelChange()">
+							{{ __("Cancel") }}
+						</Button>
+						<Button class="flex-1" variant="solid" @click="paymentCheck.confirmChange()">
+							{{ __("Continue to Payment") }}
+						</Button>
+					</div>
+				</template>
+			</Dialog>
 
 			<!-- Clear Cart Confirmation Dialog -->
 			<Dialog
@@ -946,13 +1067,22 @@
 						<Button
 							v-if="
 								uiStore.errorRetryAction === 'sync' &&
-								uiStore.errorRetryActionData?.failedInvoiceId
+								(uiStore.errorRetryActionData?.failedInvoiceId ||
+									uiStore.errorRetryActionData?.failedExpenseId)
 							"
 							variant="outline"
 							theme="red"
-							@click="handleDeleteFailedInvoice"
+							@click="
+								uiStore.errorRetryActionData?.failedInvoiceId
+									? handleDeleteFailedInvoice()
+									: handleDeleteFailedExpense()
+							"
 						>
-							{{ __("Delete Invoice") }}
+							{{
+								uiStore.errorRetryActionData?.failedInvoiceId
+									? __("Delete Invoice")
+									: __("Delete Expense")
+							}}
 						</Button>
 						<div v-else></div>
 						<div class="flex gap-2">
@@ -967,6 +1097,49 @@
 								{{ __("Try Again") }}
 							</Button>
 						</div>
+					</div>
+				</template>
+			</Dialog>
+
+			<!-- The last sale was saved: told once, kept until the cashier dismisses it (Ruling 144) -->
+			<Dialog
+				v-model="showMadeSaleNotice"
+				:disableOutsideClickToClose="true"
+				:options="{ title: __('Last sale already saved'), size: 'md' }"
+			>
+				<template #body-content>
+					<p class="py-3 text-sm text-gray-700">
+						{{ __("The last sale was saved as {0}", [cartStore.madeSaleNotice]) }}
+					</p>
+				</template>
+				<template #actions>
+					<div class="flex justify-end w-full">
+						<Button variant="solid" @click="cartStore.dismissMadeSaleNotice()">
+							{{ __("Done") }}
+						</Button>
+					</div>
+				</template>
+			</Dialog>
+
+			<!-- The last sale may already be saved: the cashier decides (Ruling 146 (b)) -->
+			<Dialog
+				v-model="showSubmitDecision"
+				:disableOutsideClickToClose="true"
+				:options="{ title: __('The last sale may already be saved'), size: 'md' }"
+			>
+				<template #body-content>
+					<p class="py-3 text-sm text-gray-700">
+						{{ __("The last sale may already be saved. Is this the same sale?") }}
+					</p>
+				</template>
+				<template #actions>
+					<div class="flex justify-end gap-2 w-full">
+						<Button variant="subtle" @click="cartStore.decideSubmit('new')">
+							{{ __("New sale") }}
+						</Button>
+						<Button variant="solid" @click="cartStore.decideSubmit('same')">
+							{{ __("Same sale — don't charge again") }}
+						</Button>
 					</div>
 				</template>
 			</Dialog>
@@ -992,7 +1165,9 @@
 // Module-scoped init guard — prevents redundant heavy initialization
 // when component remounts due to translationVersion changes.
 // Tracks the profile+shift key so a user/shift change correctly re-initializes.
+// biome-ignore lint/style/useConst: Reassigned from script setup lifecycle handlers.
 let _initializedKey = null;
+// biome-ignore lint/style/useConst: Reassigned from script setup lifecycle handlers.
 let _posInitPromise = null;
 </script>
 
@@ -1008,30 +1183,40 @@ import POSHeader from "@/components/pos/POSHeader.vue";
 import BatchSerialDialog from "@/components/sale/BatchSerialDialog.vue";
 import CouponDialog from "@/components/sale/CouponDialog.vue";
 import CreateCustomerDialog from "@/components/sale/CreateCustomerDialog.vue";
+import { applyVerificationPatch } from "@/utils/customerVerification";
 import CustomerDialog from "@/components/sale/CustomerDialog.vue";
 import DraftInvoicesDialog from "@/components/sale/DraftInvoicesDialog.vue";
 import InvoiceCart from "@/components/sale/InvoiceCart.vue";
 import InvoiceHistoryDialog from "@/components/sale/InvoiceHistoryDialog.vue";
+import ShiftHistoryDialog from "@/components/sale/ShiftHistoryDialog.vue";
 import ItemSelectionDialog from "@/components/sale/ItemSelectionDialog.vue";
 import ItemsSelector from "@/components/sale/ItemsSelector.vue";
 import OffersDialog from "@/components/sale/OffersDialog.vue";
 import OfflineInvoicesDialog from "@/components/sale/OfflineInvoicesDialog.vue";
+import UnsettledCheckoutBanner from "@/components/sale/UnsettledCheckoutBanner.vue";
+import { checkoutGuardName, checkoutTabGuard, currentUserId } from "@/utils/checkoutTabGuard";
 import PaymentDialog from "@/components/sale/PaymentDialog.vue";
+import ProductManagement from "@/components/sale/ProductManagement.vue";
 import PromotionManagement from "@/components/sale/PromotionManagement.vue";
 import ReturnInvoiceDialog from "@/components/sale/ReturnInvoiceDialog.vue";
+import ExpenseDialog from "@/components/sale/ExpenseDialog.vue";
 import WarehouseAvailabilityDialog from "@/components/sale/WarehouseAvailabilityDialog.vue";
 import POSSettings from "@/components/settings/POSSettings.vue";
 import InvoiceManagement from "@/components/invoices/InvoiceManagement.vue";
 import InvoiceDetailDialog from "@/components/invoices/InvoiceDetailDialog.vue";
 import { useRealtimeStock } from "@/composables/useRealtimeStock";
 import { useSessionLock } from "@/composables/useSessionLock";
+import { useGlobalShortcuts } from "@/composables/useKeyboardShortcuts";
+import { getDistinctUoms } from "@/utils/itemUoms";
 import { usePOSEvents } from "@/composables/usePOSEvents";
 import { useLocale } from "@/composables/useLocale";
+import { usePaymentOpenCheck } from "@/composables/usePaymentOpenCheck";
 import { session } from "@/data/session";
 import { useUserData } from "@/data/user";
-import { parseError } from "@/utils/errorHandler";
+import { parseError, submitErrorContext } from "@/utils/errorHandler";
 import { cleanupUserSession } from "@/utils/sessionCleanup";
 import { offlineWorker } from "@/utils/offline/workerClient";
+import { deductCachedBatchQty } from "@/utils/offline/items";
 import { cacheOfflineReceiptPayload } from "@/utils/offline/offlineReceiptCache";
 import { cacheInvoiceHistory, getCachedInvoiceHistory } from "@/utils/offline/sync";
 import {
@@ -1049,16 +1234,23 @@ import { useToast } from "@/composables/useToast";
 
 import { useCustomerSearchStore } from "@/stores/customerSearch";
 import { useItemSearchStore } from "@/stores/itemSearch";
+import { useSerialNumberStore } from "@/stores/serialNumber";
 import { useStockStore } from "@/stores/stock";
 // Pinia Stores
 import { usePOSCartStore } from "@/stores/posCart";
 import { usePOSDraftsStore } from "@/stores/posDrafts";
+import { usePOSOffersStore } from "@/stores/posOffers";
+import { useReconnectRecovery } from "@/composables/useReconnectRecovery";
+import { useCacheWriteWarning } from "@/composables/useCacheWriteWarning";
 import { usePOSSettingsStore } from "@/stores/posSettings";
 import { usePOSShiftStore } from "@/stores/posShift";
 import { usePOSSyncStore } from "@/stores/posSync";
 import { usePOSUIStore } from "@/stores/posUI";
 import { useBootstrapStore } from "@/stores/bootstrap";
 import { logger } from "@/utils/logger";
+import { buildOfflineInvoiceData } from "@/utils/offlineInvoicePayload";
+import { canCloseShiftWithPendingExpenses } from "@/utils/shiftGuards";
+import { checkItemPrice } from "@/utils/priceValidator";
 import { shouldValidateItemStock } from "@/utils/stockValidator";
 
 // Initialize stores
@@ -1067,11 +1259,25 @@ const shiftStore = usePOSShiftStore();
 const uiStore = usePOSUIStore();
 const offlineStore = usePOSSyncStore();
 const draftsStore = usePOSDraftsStore();
+const offersStore = usePOSOffersStore();
 const posSettingsStore = usePOSSettingsStore();
 const itemStore = useItemSearchStore();
 const stockStore = useStockStore();
 const customerSearchStore = useCustomerSearchStore();
 const bootstrapStore = useBootstrapStore();
+
+// Back online after an offline start: reload tax rules, offers and items (D-R4-02)
+useReconnectRecovery({
+	isOffline: () => offlineStore.isOffline,
+	isReady: () => Boolean(_initializedKey),
+	cart: cartStore,
+	offers: offersStore,
+	items: itemStore,
+	profileName: () => shiftStore.profileName,
+	settings: () => posSettingsStore.settings,
+	worker: offlineWorker,
+});
+
 // Note: settingsStore is an alias to posSettingsStore (same Pinia store singleton)
 const settingsStore = posSettingsStore;
 
@@ -1080,6 +1286,7 @@ const { onStockUpdate } = useRealtimeStock();
 
 // Session lock (inactivity + tab-refocus)
 const {
+	isLocked,
 	lock: lockSession,
 	configure: configureSessionLock,
 	startActivityTracking,
@@ -1097,6 +1304,8 @@ const {
 
 // Initialize toast
 const { showSuccess, showError, showWarning } = useToast();
+// An offline cache write lost because the worker is down is said, once in a while
+useCacheWriteWarning(showWarning);
 
 // Initialize logger
 const log = logger.create("POSSale");
@@ -1109,10 +1318,72 @@ const { isRTL } = useLocale();
 
 // Component refs
 const itemsSelectorRef = ref(null);
+const invoiceCartRef = ref(null);
 const offersDialogRef = ref(null);
 const containerRef = ref(null);
+// The item/cart split follows the container's own width (sidebar, banner, window)
+const containerObserver =
+	typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => updateLayoutBounds()) : null;
+watch(containerRef, (el, oldEl) => {
+	if (oldEl) containerObserver?.unobserve(oldEl);
+	if (el) {
+		containerObserver?.observe(el);
+		updateLayoutBounds();
+	}
+});
 const dividerRef = ref(null);
 const pendingPaymentAfterCustomer = ref(false);
+// Opening payment re-checks the price online first (Ruling 101)
+const paymentCheck = usePaymentOpenCheck({
+	isOffline: () => offlineStore.isOffline,
+	checkPrice: () => cartStore.checkPriceBeforePayment(),
+	openPayment: () => {
+		uiStore.showPaymentDialog = true;
+	},
+	showError: (error) => {
+		const errorContext = parseError(error);
+		if (errorContext.couponRefused) {
+			// The coupon is gone from the cart; the cashier sees why (D-R3-08)
+			cartStore.dropRefusedCoupon();
+			uiStore.showError(errorContext.title, errorContext.message);
+			return;
+		}
+		showError(errorContext.message || __("Could not check the invoice total"));
+	},
+	// A submit of this cart that got no answer may already be made (D-19): send it
+	// again, with its key and payments, instead of re-pricing an already-made sale.
+	resumeUnresolved: () =>
+		cartStore.lastOnlinePayment && cartStore.hasUnresolvedSubmit()
+			? handlePaymentCompleted(cartStore.lastOnlinePayment)
+			: null,
+	// No offline block: at the submit the cashier decides (Ruling 146 (b)).
+});
+// Back online: settle a cleared, unanswered submit's key (Ruling 141).
+watch(
+	() => offlineStore.isOffline,
+	(offline, wasOffline) => {
+		if (!offline && wasOffline) cartStore.resolvePendingSubmit();
+	}
+);
+const showSubmitDecision = computed({
+	get: () => Boolean(cartStore.submitDecision),
+	set: (open) => {
+		// Closed without a choice: nothing is submitted.
+		if (!open) cartStore.decideSubmit(null);
+	},
+});
+const showMadeSaleNotice = computed({
+	get: () => Boolean(cartStore.madeSaleNotice),
+	set: (open) => {
+		if (!open) cartStore.dismissMadeSaleNotice();
+	},
+});
+const showTotalChangedDialog = computed({
+	get: () => Boolean(paymentCheck.pendingChange.value),
+	set: (open) => {
+		if (!open) paymentCheck.cancelChange();
+	},
+});
 const logoutAfterClose = ref(false);
 const editCustomer = ref(null); // Customer being edited (null for create mode)
 const showClearCacheDialog = ref(false);
@@ -1145,6 +1416,10 @@ function computeCartHash() {
 // Promotion dialog
 const showPromotionManagement = ref(false);
 
+// Product Management dialog
+const showProductManagement = ref(false);
+const canAccessProductManagement = ref(false);
+
 // Settings dialog
 const showPOSSettings = ref(false);
 
@@ -1160,6 +1435,9 @@ const selectedInvoiceForView = ref(null);
 
 // Invoice history data (used by InvoiceManagement component)
 const invoiceHistoryData = ref([]);
+
+// Shift History dialog
+const showShiftHistoryDialog = ref(false);
 
 // Stock sync status
 const isStockSyncActive = ref(false);
@@ -1191,10 +1469,23 @@ watch(
 	(newProfile) => {
 		if (newProfile) {
 			warehousesResource.reload();
+			loadProductManagementPermissions();
 		}
 	},
 	{ immediate: true }
 );
+
+async function loadProductManagementPermissions() {
+	try {
+		const result = await call(
+			"pos_next.api.product_management.get_product_management_permissions"
+		);
+		canAccessProductManagement.value = Boolean(result?.can_access);
+	} catch (error) {
+		log.error("Error loading product management permissions:", error);
+		canAccessProductManagement.value = false;
+	}
+}
 
 // Computed for warehouses - returns all warehouses for the company
 const profileWarehouses = computed(() => {
@@ -1217,6 +1508,9 @@ const profileWarehouses = computed(() => {
 });
 
 const canAccessShiftActions = computed(() => shiftStore.hasOpenShift);
+const canRecordPosExpense = computed(
+	() => canAccessShiftActions.value && shiftStore.allowPosExpense
+);
 
 /** Desk link only for users with the Nexus POS Manager role (from bootstrap API). */
 const canSwitchToDesk = computed(() => Boolean(bootstrapStore.data?.can_switch_to_desk));
@@ -1225,13 +1519,27 @@ const canSwitchToDesk = computed(() => Boolean(bootstrapStore.data?.can_switch_t
 let resizeState = null;
 let bodyStyleSnapshot = null;
 
+// Window resize listener (passive for better performance)
+function handleWindowResize() {
+	uiStore.setWindowWidth(window.innerWidth);
+	updateLayoutBounds();
+}
+
 onMounted(async () => {
-	// Window resize listeners (passive for better performance)
-	const handleResize = () => {
-		uiStore.setWindowWidth(window.innerWidth);
-		updateLayoutBounds();
-	};
-	window.addEventListener("resize", handleResize, { passive: true });
+	window.addEventListener("resize", handleWindowResize, { passive: true });
+
+	// Global keyboard shortcuts (F-keys also fire from the search input)
+	// Skip if any dialog is open, the session is locked or the clear-cache overlay is
+	// showing. isLocked/showClearCacheDialog aren't wired into uiStore.isAnyDialogOpen,
+	// so they're checked explicitly here.
+	useGlobalShortcuts(
+		() => uiStore.isAnyDialogOpen || isLocked.value || showClearCacheDialog.value,
+		{
+			F4: () => itemsSelectorRef.value?.focusSearchInput(),
+			F8: () => invoiceCartRef.value?.focusCustomerSearch(),
+			F9: () => handleProceedToPayment(),
+		}
+	);
 
 	// Set up real-time stock update listener
 	const cleanup = onStockUpdate(async (stockUpdates) => {
@@ -1457,8 +1765,13 @@ onMounted(async () => {
 			cartStore.setDefaultCustomer(),
 			offlineStore.isOffline
 				? offlineStore.checkOfflineCacheAvailability()
-				: offlineStore.preloadDataForOffline(shiftStore.currentProfile),
+				: offlineStore.preloadDataForOffline(
+						shiftStore.currentProfile,
+						shiftStore.currentShift?.name
+				  ),
 			draftsStore.updateDraftsCount(),
+			// Invoices queued in an earlier offline session: sync now, not on the next reconnect
+			offlineStore.isOffline ? null : offlineStore.syncAllPending(),
 		]);
 
 		// Wait for settings (required for tax rules) + all background ops
@@ -1482,6 +1795,11 @@ onMounted(async () => {
 		// Load tax rules (depends on settings being loaded)
 		await cartStore.loadTaxRules(shiftStore.profileName, posSettingsStore.settings);
 
+		// Bring back the cart open before the reload (D-4), after the default customer
+		// is set and before the cart is first shown.
+		await cartStore.restoreOpenCart(openCartScope());
+		previousCartHash = computeCartHash();
+
 		_initializedKey = `${shiftStore.profileName}::${shiftStore.currentShift?.name}`;
 	}
 });
@@ -1500,63 +1818,10 @@ watch(
 	}
 );
 
-// Watch for cart changes to re-apply offers
-// Comprehensive watcher that detects all cart changes including:
-// - Items added/removed (length changes)
-// - Quantity changes
-// - Rate/price changes
-// - Discount changes
-// - Item properties that affect offers
-watch(
-	() => computeCartHash(),
-	(newHash) => {
-		// Only proceed if there are applied offers
-		if (cartStore.appliedOffers.length === 0) {
-			return;
-		}
-
-		// Skip if cart content hasn't actually changed
-		if (newHash === previousCartHash) {
-			return;
-		}
-
-		previousCartHash = newHash;
-
-		// Clear existing timer to prevent multiple API calls
-		if (offerReapplyTimer.value) {
-			clearTimeout(offerReapplyTimer.value);
-		}
-
-		// Set new timer - reapply offers after 500ms of no changes
-		offerReapplyTimer.value = setTimeout(async () => {
-			await cartStore.reapplyOffer(shiftStore.currentProfile);
-		}, 500);
-	}
-);
-
-// Watch for customer changes - customer affects which offers are applicable
-watch(
-	() => cartStore.customer,
-	(newCustomer, oldCustomer) => {
-		const newCustomerName = newCustomer?.name || newCustomer;
-		const oldCustomerName = oldCustomer?.name || oldCustomer;
-
-		// Only reapply if customer actually changed
-		if (newCustomerName !== oldCustomerName) {
-			// Clear existing timer
-			if (offerReapplyTimer.value) {
-				clearTimeout(offerReapplyTimer.value);
-			}
-
-			// Reapply offers immediately when customer changes
-			// This will discover newly eligible offers even if cart has no current offers
-			offerReapplyTimer.value = setTimeout(async () => {
-				await cartStore.reapplyOffer(shiftStore.currentProfile);
-			}, 300);
-		}
-	},
-	{ deep: true }
-);
+// Cart and customer offer synchronization is handled centrally in posCart.js via
+// debouncedProcessOffers() inside offerQueue, so no duplicate reapplyOffer
+// timers are needed here (running reapplyOffer outside offerQueue raced with
+// processOffersInternal and skipped F&F re-evaluation).
 
 // Watch for applied offers changes - handle when offers are added/removed
 watch(
@@ -1629,10 +1894,8 @@ watch(
 );
 
 onUnmounted(() => {
-	window.removeEventListener("resize", () => {
-		uiStore.setWindowWidth(window.innerWidth);
-		updateLayoutBounds();
-	});
+	window.removeEventListener("resize", handleWindowResize);
+	containerObserver?.disconnect();
 	stopResize();
 
 	// Stop periodic stock sync on unmount
@@ -1767,10 +2030,27 @@ async function updatePeriodicStockSyncItems(warehouse) {
 	}
 }
 
+/**
+ * Offline invoices synced: replace local stock, batch and serial figures with server values
+ */
+async function handleOfflineInvoicesSynced() {
+	useSerialNumberStore().clearCache();
+	try {
+		await Promise.all([
+			stockStore.refresh(null, shiftStore.profileWarehouse),
+			itemStore.refreshBatchSerialCache(),
+		]);
+	} catch (error) {
+		log.error("Failed to refresh stock after offline sync:", error);
+	}
+}
+window.addEventListener("offlineInvoicesSynced", handleOfflineInvoicesSynced);
+
 // Cleanup event listeners on unmount
 onUnmounted(() => {
 	window.removeEventListener("stockSyncComplete", handleStockSyncComplete);
 	window.removeEventListener("stockSyncError", handleStockSyncError);
+	window.removeEventListener("offlineInvoicesSynced", handleOfflineInvoicesSynced);
 });
 
 // Handlers
@@ -1793,8 +2073,13 @@ async function handleShiftOpened() {
 		cartStore.setDefaultCustomer(),
 		offlineStore.isOffline
 			? offlineStore.checkOfflineCacheAvailability()
-			: offlineStore.preloadDataForOffline(shiftStore.currentProfile),
+			: offlineStore.preloadDataForOffline(
+					shiftStore.currentProfile,
+					shiftStore.currentShift?.name
+			  ),
 		draftsStore.updateDraftsCount(),
+		// Invoices queued in an earlier offline session: sync now, not on the next reconnect
+		offlineStore.isOffline ? null : offlineStore.syncAllPending(),
 	]);
 
 	// Wait for settings (required for tax rules) + all background ops
@@ -1814,16 +2099,62 @@ async function handleShiftOpened() {
 	// Load tax rules (depends on settings being loaded)
 	await cartStore.loadTaxRules(shiftStore.profileName, posSettingsStore.settings);
 
-	_initializedProfile = shiftStore.profileName;
+	// Save the open cart for this shift from now on (D-4).
+	await cartStore.restoreOpenCart(openCartScope());
+	previousCartHash = computeCartHash();
+
+	_initializedKey = `${shiftStore.profileName}::${shiftStore.currentShift?.name}`;
 
 	// Start session lock tracking now that a shift is open and POS is ready
 	startActivityTracking();
 	showSuccess(__("You can now start making sales"));
 }
 
+// A restored cart that was sold before the reload is shown as that sale (Ruling 136 (a))
+watch(
+	() => cartStore.alreadySubmittedInvoice,
+	(invoice) => {
+		if (!invoice) return;
+		cartStore.alreadySubmittedInvoice = null;
+		previousCartHash = "";
+		uiStore.showPaymentDialog = false;
+		const total = invoice.rounded_total || invoice.grand_total || 0;
+		uiStore.showSuccess(invoice.name, total, invoice.paid_amount || total);
+		showWarning(__("Invoice {0} was already submitted. The restored cart was closed.", [invoice.name]));
+	}
+);
+
+// A restored cart whose offline sale was queued before the reload is closed (F6)
+watch(
+	() => cartStore.alreadyQueuedSale,
+	(sale) => {
+		if (!sale) return;
+		cartStore.alreadyQueuedSale = null;
+		previousCartHash = "";
+		uiStore.showPaymentDialog = false;
+		showWarning(__("This sale is already queued offline. The restored cart was closed."));
+	}
+);
+
+/** Who the open cart is saved for (D-4): this user, POS Profile and opening shift. */
+function openCartScope() {
+	return {
+		user: session.user,
+		pos_profile: shiftStore.profileName,
+		pos_opening_shift: shiftStore.currentShift?.name,
+	};
+}
+
 async function handleShiftClosed() {
 	uiStore.showCloseShiftDialog = false;
+	// The next shift starts without the last unanswered submit's key (Ruling 141).
+	cartStore.dropPendingSubmit();
 	showSuccess(__("Shift closed successfully"));
+
+	// The closed shift's cart is dropped, in memory and in storage (D-4).
+	await cartStore.stopCartPersistence();
+	previousCartHash = "";
+	editingOfflineContext = null;
 
 	// Check if logout should happen after closing shift
 	if (logoutAfterClose.value) {
@@ -1902,8 +2233,8 @@ function handleItemSelected(item, autoAdd = false) {
 		return;
 	}
 
-	// Check for UOMs
-	if (item.item_uoms && item.item_uoms.length > 0) {
+	// Check for UOMs (picker only when there is a real choice, or to keep a scanned weight)
+	if (getDistinctUoms(item).length > 1 || (item.resolved_qty && item.item_uoms?.length > 0)) {
 		cartStore.setPendingItem(item, 1, "uom");
 		uiStore.showItemSelectionDialog = true;
 		return;
@@ -1942,13 +2273,13 @@ function handleAdditionalDiscountUpdate(discountAmount) {
 
 function handleCustomerSelected(selectedCustomer) {
 	if (selectedCustomer) {
-		cartStore.setCustomer(selectedCustomer);
+		const customerReady = Promise.resolve(cartStore.setCustomer(selectedCustomer)).catch(() => {});
 		uiStore.showCustomerDialog = false;
-		showSuccess(__("{0} selected", [selectedCustomer.customer_name]));
 
 		if (pendingPaymentAfterCustomer.value) {
 			pendingPaymentAfterCustomer.value = false;
-			uiStore.showPaymentDialog = true;
+			// The check prices the cart for this customer: wait for setCustomer.
+			customerReady.then(() => paymentCheck.requestPayment());
 		}
 	} else {
 		cartStore.setCustomer(null);
@@ -1967,7 +2298,7 @@ function handleEditCustomer(customer) {
 	uiStore.showCreateCustomerDialog = true;
 }
 
-function handleProceedToPayment() {
+async function handleProceedToPayment() {
 	if (cartStore.isEmpty) {
 		showWarning(__("Please add items to cart before proceeding to payment"));
 		return;
@@ -1981,7 +2312,14 @@ function handleProceedToPayment() {
 		return;
 	}
 
-	uiStore.showPaymentDialog = true;
+	// A cart restored with a payment draft is checked first: it may be sold already (Ruling 136)
+	const gate = await cartStore.ensurePaymentAllowed();
+	if (!gate.allowed) {
+		if (gate.message) showWarning(gate.message);
+		return;
+	}
+
+	paymentCheck.requestPayment();
 }
 
 async function handleDeleteFailedInvoice() {
@@ -1997,13 +2335,28 @@ async function handleDeleteFailedInvoice() {
 	}
 }
 
-async function handleErrorRetry() {
+async function handleDeleteFailedExpense() {
+	if (!uiStore.errorRetryActionData?.failedExpenseId) return;
+
+	const expenseId = uiStore.errorRetryActionData.failedExpenseId;
 	uiStore.clearError();
-	if (uiStore.errorRetryAction === "payment") {
+
+	try {
+		await offlineStore.deleteOfflineExpense(expenseId);
+	} catch (error) {
+		// Error is handled in the store
+	}
+}
+
+async function handleErrorRetry() {
+	// clearError resets the retry action: read it first.
+	const action = uiStore.errorRetryAction;
+	uiStore.clearError();
+	if (action === "payment") {
 		setTimeout(() => {
-			uiStore.showPaymentDialog = true;
+			paymentCheck.requestPayment();
 		}, 300);
-	} else if (uiStore.errorRetryAction === "sync") {
+	} else if (action === "sync") {
 		await offlineStore.loadPendingInvoices();
 		setTimeout(() => {
 			handleSyncClick();
@@ -2011,7 +2364,37 @@ async function handleErrorRetry() {
 	}
 }
 
+/**
+ * One checkout at a time per cashier, shift and profile across browser tabs (see
+ * checkoutTabGuard.js). A second tab is told to wait; a double press in this tab is ignored,
+ * as the submit gate always did.
+ */
 async function handlePaymentCompleted(paymentData) {
+	const slot = await checkoutTabGuard.acquire(
+		checkoutGuardName({
+			posProfile: cartStore.posProfile,
+			user: currentUserId(),
+			shift: cartStore.posOpeningShift,
+		})
+	);
+	if (!slot.ok) {
+		if (slot.reason === "other_tab") {
+			showWarning(
+				__(
+					"Another POS tab is completing a sale. Wait for it to finish, or close it, then press pay again."
+				)
+			);
+		}
+		return;
+	}
+	try {
+		await processPayment(paymentData);
+	} finally {
+		slot.release();
+	}
+}
+
+async function processPayment(paymentData) {
 	try {
 		const customerValue = cartStore.customer?.name || cartStore.customer;
 		if (!customerValue && !shiftStore.profileCustomer) {
@@ -2054,33 +2437,37 @@ async function handlePaymentCompleted(paymentData) {
 		const draftIdToDelete = cartStore.currentDraftId;
 
 		if (offlineStore.isOffline) {
-			// Use the same item transformation as online flow for consistency
-			// This ensures rate, discount_percentage, discount_amount, and pricing_rules
-			// are all correctly formatted for ERPNext
-			const preparedItems = cartStore.formatItemsForSubmission(cartStore.invoiceItems);
-
+			// A restored cart whose draft may be sold already is not paid offline (Ruling 136 (b))
+			if (cartStore.paymentBlockedMessage) throw new Error(cartStore.paymentBlockedMessage);
+			// An earlier submit's outcome is unknown: the cashier decides (Ruling 146 (b)).
+			const gate = await cartStore.settlePendingSubmit({ offline: true });
+			if (gate.stop) {
+				uiStore.showPaymentDialog = false;
+				return;
+			}
 			const invoiceData = {
-				pos_profile: cartStore.posProfile,
-				posa_pos_opening_shift: cartStore.posOpeningShift,
-				company: shiftStore.profileCompany,
-				customer: customerValue || shiftStore.profileCustomer,
-				items: preparedItems,
-				payments: JSON.parse(JSON.stringify(cartStore.payments)),
-				sales_team: JSON.parse(JSON.stringify(cartStore.salesTeam || [])),
-				grand_total: cartStore.grandTotal,
-				total_tax: cartStore.totalTax,
-				total_discount: cartStore.totalDiscount,
-				write_off_amount: paymentData.write_off_amount || 0,
-				change_amount: paymentData.change_amount || 0,
-				is_credit_sale: paymentData.is_credit_sale ? 1 : 0,
-				receivable_account: paymentData.receivable_account || null,
-				edited_from: editingOfflineContext?.originalOfflineId || null,
+				...buildOfflineInvoiceData({
+					cart: cartStore,
+					shift: shiftStore,
+					customer: customerValue,
+					paymentData,
+					editedFrom: editingOfflineContext?.originalOfflineId,
+					// The cashier said "same sale": the sync returns that sale if it was made,
+					// an order's too (Ruling 146 (c)).
+					idempotencyKey: gate.carry?.key || null,
+					idempotencyDoctype: gate.carry?.doctype || null,
+				}),
+				// The cart's own id, saved with it: paying a restored cart again finds this
+				// sale already queued, and the server dedups one already synced (Ruling 136 (d)).
+				offline_id: await cartStore.checkoutOfflineId(),
 			};
 
 			// Save to the offline queue first so we can use the worker's
 			// canonical pos_offline_<uuid> id as the cache key — keeping
 			// IndexedDB and sessionStorage aligned on a single identifier.
 			const saveResult = await offlineStore.saveInvoiceOffline(invoiceData);
+			// The queued sale carries the pending key (if any); its sync resolves it.
+			if (invoiceData.idempotency_key) cartStore.releaseSubmitKey();
 			const offlineReceiptName =
 				saveResult?.offline_id || invoiceData.offline_id || `pos_offline_${Date.now()}`;
 
@@ -2098,8 +2485,10 @@ async function handlePaymentCompleted(paymentData) {
 				editingOfflineContext = null;
 			}
 
-			const paidAmount = paymentData.paid_amount ?? cartStore.grandTotal ?? 0;
 			const grandTotal = cartStore.grandTotal || 0;
+			// Paid at the rounded total when the POS Profile rounds (D-5)
+			const payableTotal = cartStore.roundedTotal ?? grandTotal;
+			const paidAmount = paymentData.paid_amount ?? payableTotal ?? 0;
 			const customerLabel =
 				cartStore.customer?.customer_name ||
 				cartStore.customer?.name ||
@@ -2108,29 +2497,54 @@ async function handlePaymentCompleted(paymentData) {
 
 			const offlinePrintDoc = {
 				name: offlineReceiptName,
-				doctype: "Sales Invoice",
+				// The queued document's own doctype: an order prints as an order (I-2)
+				doctype: invoiceData.doctype || "Sales Invoice",
 				is_offline: true,
 				pos_profile: cartStore.posProfile,
 				posting_date: new Date().toISOString().slice(0, 10),
 				company: shiftStore.profileCompany || undefined,
 				customer_name: customerLabel,
-				items: preparedItems.map((item) => ({
+				// The items the queued sale carries, as formatItemsForSubmission built them
+				items: invoiceData.items.map((item) => ({
 					...item,
 					quantity: item.qty ?? item.quantity,
 				})),
 				grand_total: grandTotal,
+				rounded_total: payableTotal,
+				rounding_adjustment: cartStore.roundingAdjustment || 0,
 				total_taxes_and_charges: cartStore.totalTax,
 				payments: invoiceData.payments,
 				paid_amount: paidAmount,
 				change_amount: paymentData.change_amount || 0,
-				outstanding_amount: Math.max(0, grandTotal - paidAmount),
-				status: Math.max(0, grandTotal - paidAmount) < 0.01 ? "Paid" : "Unpaid",
+				outstanding_amount: Math.max(0, payableTotal - paidAmount),
+				status: Math.max(0, payableTotal - paidAmount) < 0.01 ? "Paid" : "Unpaid",
 				docstatus: 0,
 			};
 			uiStore.setLastOfflinePrintDoc(offlinePrintDoc);
 			cacheOfflineReceiptPayload(offlineReceiptName, offlinePrintDoc);
+
+			// Deduct sold stock locally; the server refresh after sync replaces it. An order
+			// takes no stock (I-2).
+			const soldQty = new Map();
+			for (const item of invoiceData.doctype === "Sales Order" ? [] : invoiceData.items) {
+				const qty = (item.qty || 0) * (item.conversion_factor || 1);
+				soldQty.set(item.item_code, (soldQty.get(item.item_code) || 0) + qty);
+				if (item.batch_no) {
+					deductCachedBatchQty(item.item_code, item.batch_no, qty).catch(() => {});
+				}
+			}
+			const stockUpdates = [...soldQty]
+				.filter(([itemCode]) => stockStore.server.has(itemCode))
+				.map(([itemCode, qty]) => ({
+					item_code: itemCode,
+					actual_qty: stockStore.getStockInfo(itemCode).server - qty,
+					warehouse: shiftStore.profileWarehouse,
+				}));
+			stockStore.update(stockUpdates);
+			offlineWorker.updateStockQuantities(stockUpdates).catch(() => {});
+
 			uiStore.showPaymentDialog = false;
-			cartStore.clearCart();
+			cartStore.clearCart({ returnSerials: false });
 			// Reset cart hash after successful payment
 			previousCartHash = "";
 
@@ -2150,7 +2564,7 @@ async function handlePaymentCompleted(paymentData) {
 					);
 				} catch (error) {
 					log.error("Offline auto-print error:", error);
-					uiStore.showSuccess(offlineReceiptName, grandTotal, paymentData.paid_amount);
+					uiStore.showSuccess(offlineReceiptName, payableTotal, paymentData.paid_amount);
 					showWarning(
 						__(
 							"Invoice {0} saved offline but print failed — open Print from the success dialog",
@@ -2159,17 +2573,27 @@ async function handlePaymentCompleted(paymentData) {
 					);
 				}
 			} else {
-				uiStore.showSuccess(offlineReceiptName, grandTotal, paymentData.paid_amount);
+				uiStore.showSuccess(offlineReceiptName, payableTotal, paymentData.paid_amount);
 				showSuccess(__("Invoice saved offline. Will sync when online"));
 			}
 		} else {
 			// Get item codes from cart before clearing
 			const soldItemCodes = cartStore.invoiceItems.map((item) => item.item_code);
+			const soldBatches = cartStore.invoiceItems.filter((item) => item.batch_no);
 
+			// Re-sent by resumeUnresolved above; saved with the cart, so it survives a reload (F6).
+			cartStore.lastOnlinePayment = JSON.parse(JSON.stringify(paymentData));
 			const result = await cartStore.submitInvoice({
 				isCreditSale: Boolean(paymentData.is_credit_sale),
 				receivableAccount: paymentData.receivable_account || null,
 			});
+
+			// The last sale was made (the notice tells it), or the cashier closed the
+			// "same sale?" dialog: nothing was submitted and the cart stays (Ruling 146).
+			if (result?.stopped) {
+				uiStore.showPaymentDialog = false;
+				return;
+			}
 
 			if (result) {
 				uiStore.clearLastOfflinePrintDoc();
@@ -2197,11 +2621,14 @@ async function handlePaymentCompleted(paymentData) {
 				}
 
 				const invoiceName = result.name || result.message?.name || __("Unknown");
-				const invoiceTotal = result.grand_total || result.total || 0;
+				// What was collected: the rounded total when the invoice rounds (D-5); submit_invoice
+				// does not return rounded_total, so the payable total of the cart is the fallback.
+				const invoiceTotal =
+					result.rounded_total || cartStore.paymentTotal || result.grand_total || result.total || 0;
 				const paidAmount = paymentData.paid_amount || invoiceTotal;
 
 				uiStore.showPaymentDialog = false;
-				cartStore.clearCart();
+				cartStore.clearCart({ returnSerials: false });
 				// Reset cart hash after successful payment
 				previousCartHash = "";
 
@@ -2210,17 +2637,30 @@ async function handlePaymentCompleted(paymentData) {
 					draftsStore.deleteDraft(draftIdToDelete);
 				}
 
-				// Refresh stock - Direct API (50-200ms), no Socket.IO lag!
-				await stockStore.refresh(soldItemCodes, shiftStore.profileWarehouse);
+				// Keep the offline batch cache in step; the stock refresh covers stock only
+				for (const item of soldBatches) {
+					const qty = (item.quantity || item.qty || 0) * (item.conversion_factor || 1);
+					deductCachedBatchQty(item.item_code, item.batch_no, qty).catch(() => {});
+				}
 
 				// Refresh invoice history cache in background (non-blocking)
 				loadInvoiceHistoryData().catch((err) =>
 					log.debug("Background invoice cache refresh failed:", err)
 				);
 
+				// Stock refresh is not needed to show the receipt: start it now, never wait for it
+				// (it has its own 10 s limit and handles its own errors).
+				stockStore.refresh(soldItemCodes, shiftStore.profileWarehouse);
+
 				if (shiftStore.autoPrintEnabled || posSettingsStore.silentPrint) {
 					try {
-						await handlePrintInvoice({ name: invoiceName });
+						await handlePrintInvoice(
+							{ name: invoiceName },
+							{
+								printFormat: shiftStore.currentProfile?.print_format || null,
+								letterhead: shiftStore.currentProfile?.letter_head || null,
+							}
+						);
 						showSuccess(__("Invoice {0} created and sent to printer", [invoiceName]));
 					} catch (error) {
 						log.error("Auto-print error:", error);
@@ -2240,7 +2680,23 @@ async function handlePaymentCompleted(paymentData) {
 		// checkout doesn't supersede the wrong row on a fresh, unrelated sale.
 		editingOfflineContext = null;
 
-		const errorContext = parseError(error);
+		const errorContext = submitErrorContext(error, { outcomeUnknown: cartStore.hasUnresolvedSubmit() });
+		if (errorContext.couponRefused) {
+			// The coupon was used up before this sale was submitted (D-R3-08): the cart
+			// drops it and is re-priced; the cashier pays again at the new total.
+			cartStore.dropRefusedCoupon();
+			uiStore.showError(errorContext.title, errorContext.message);
+			return;
+		}
+		// The cart is kept. Online, the price check runs again (Ruling 101): when the
+		// total changed, the cashier confirms the new one, with the server's message.
+		// A submit with no answer is not re-checked: it may already be made (D-19).
+		if (
+			!cartStore.hasUnresolvedSubmit() &&
+			(await paymentCheck.recheckAfterRefusal(errorContext.message || ""))
+		)
+			return;
+
 		uiStore.showError(
 			errorContext.title || __("Error"),
 			errorContext.message || __("An unexpected error occurred"),
@@ -2279,6 +2735,26 @@ async function handleOptionSelected(option) {
 		if (option.type === "variant") {
 			const variant = option.data;
 
+			const priceCheck = checkItemPrice(variant, {
+				allowUserToEditRate: settingsStore.allowUserToEditRate,
+			});
+			if (!priceCheck.allowed) {
+				showError(
+					__('"{0}" has no active price in the price list and cannot be sold.', [
+						variant.item_name || variant.item_code,
+					])
+				);
+				return;
+			}
+			if (priceCheck.isWarning) {
+				showWarning(
+					__(
+						'"{0}" has no active price in the price list. Please set a rate before checkout.',
+						[variant.item_name || variant.item_code]
+					)
+				);
+			}
+
 			// Early out-of-stock guard for variants
 			// Full qty validation happens in cartStore.addItem()
 			if (settingsStore.shouldEnforceStockValidation() && shouldValidateItemStock(variant)) {
@@ -2296,7 +2772,7 @@ async function handleOptionSelected(option) {
 				}
 			}
 
-			if (variant.item_uoms && variant.item_uoms.length > 0) {
+			if (getDistinctUoms(variant).length > 1) {
 				cartStore.setPendingItem(variant, cartStore.pendingItemQty, "uom");
 				return;
 			}
@@ -2315,7 +2791,6 @@ async function handleOptionSelected(option) {
 					);
 					uiStore.showItemSelectionDialog = false;
 					cartStore.clearPendingItem();
-					showSuccess(__("{0} added to cart", [variant.item_name]));
 				} catch (error) {
 					showError(error.message);
 				}
@@ -2346,7 +2821,6 @@ async function handleOptionSelected(option) {
 					cartStore.addItem(itemToAdd, qty, false, shiftStore.currentProfile);
 					uiStore.showItemSelectionDialog = false;
 					cartStore.clearPendingItem();
-					showSuccess(__("{0} ({1}) added to cart", [itemToAdd.item_name, option.uom]));
 				} catch (error) {
 					showError(error.message);
 				}
@@ -2363,7 +2837,20 @@ function handleCloseShift() {
 		return;
 	}
 
+	if (!canCloseShiftWithPendingExpenses(offlineStore.pendingExpensesCount)) {
+		showError(
+			__(
+				"Sync or delete pending offline expenses before closing this shift. Unsynced cash expenses cannot be booked after the shift is closed."
+			)
+		);
+		return;
+	}
+
 	uiStore.showCloseShiftDialog = true;
+}
+
+function navigateToShiftHistory() {
+	showShiftHistoryDialog.value = true;
 }
 
 function openDraftDialog() {
@@ -2383,11 +2870,20 @@ function openHistoryDialog() {
 }
 
 function openReturnDialog() {
-	if (!canAccessShiftActions.value) {
+	// POS Settings "Allow Return" off: no returns from this POS (D-R3-10)
+	if (!canAccessShiftActions.value || !posSettingsStore.allowReturn) {
 		return;
 	}
 
 	uiStore.showReturnDialog = true;
+}
+
+function openExpenseDialog() {
+	if (!canRecordPosExpense.value) {
+		return;
+	}
+
+	uiStore.showExpenseDialog = true;
 }
 
 function switchToDesk() {
@@ -2410,6 +2906,16 @@ async function confirmLogout() {
 }
 
 function logoutWithCloseShift() {
+	if (!canCloseShiftWithPendingExpenses(offlineStore.pendingExpensesCount)) {
+		uiStore.showLogoutDialog = false;
+		showError(
+			__(
+				"Sync or delete pending offline expenses before closing this shift. Unsynced cash expenses cannot be booked after the shift is closed."
+			)
+		);
+		return;
+	}
+
 	// Open close shift dialog and remember to logout after closing
 	logoutAfterClose.value = true;
 	uiStore.showLogoutDialog = false;
@@ -2422,10 +2928,13 @@ async function handleSaveDraft() {
 		cartStore.customer,
 		cartStore.posProfile,
 		cartStore.appliedOffers,
-		cartStore.currentDraftId
+		cartStore.currentDraftId,
+		cartStore.appliedCoupon,
+		cartStore.resumableGrandTotal()
 	);
 	if (savedDraft) {
-		cartStore.clearCart();
+		// The draft now holds the serials
+		cartStore.clearCart({ returnSerials: false });
 		// Reset cart hash when cart is saved as draft and cleared
 		previousCartHash = "";
 	}
@@ -2440,7 +2949,9 @@ async function handleLoadDraft(draft) {
 				cartStore.customer,
 				cartStore.posProfile,
 				cartStore.appliedOffers,
-				cartStore.currentDraftId
+				cartStore.currentDraftId,
+				cartStore.appliedCoupon,
+				cartStore.resumableGrandTotal()
 			);
 
 			if (!saved) {
@@ -2456,8 +2967,10 @@ async function handleLoadDraft(draft) {
 
 		const draftData = await draftsStore.loadDraft(draft);
 		cartStore.invoiceItems = draftData.items;
-		cartStore.setCustomer(draftData.customer);
+		// The draft's own coupon is restored below, so the customer change keeps it.
+		cartStore.setCustomer(draftData.customer, { restoring: true });
 		cartStore.currentDraftId = draft.draft_id; // Set current draft ID
+		cartStore.restoreLineCoupon(draftData.applied_coupon);
 
 		// Rebuild incremental cache to recalculate totals
 		cartStore.rebuildIncrementalCache();
@@ -2465,9 +2978,12 @@ async function handleLoadDraft(draft) {
 		// Restore applied offers if they were saved
 		if (draftData.applied_offers && draftData.applied_offers.length > 0) {
 			cartStore.appliedOffers = draftData.applied_offers;
-			// Trigger offer reapplication to ensure they apply to all items
-			await cartStore.reapplyOffer(shiftStore.currentProfile);
 		}
+		// Re-price the loaded cart with a full, forced offer pass: it drops saved offers
+		// the cart no longer meets, applies new ones and re-checks Friends & Family.
+		// reapplyOffer() only re-checked the saved offers, and now that it runs in the
+		// offer queue it could replace a pending pass and return before running.
+		cartStore.forceRefreshOffers();
 
 		// Initialize cart hash for the loaded cart so watchers work correctly
 		previousCartHash = computeCartHash();
@@ -2481,6 +2997,16 @@ async function handleLoadDraft(draft) {
 function handleReturnCreated(returnInvoice) {
 	// Success message is already shown by ReturnInvoiceDialog
 	log.debug("Return invoice created:", returnInvoice.name);
+}
+
+function handleExpenseCreated(expense) {
+	// ExpenseDialog reloads its own list/limits; toast is shown there too
+	log.debug("POS expense recorded:", expense?.journal_entry || expense?.name);
+}
+
+function handleExpenseCancelled(expense) {
+	// ExpenseDialog reloads its own list/limits; toast is shown there too
+	log.debug("POS expense cancelled:", expense?.journal_entry || expense?.name);
 }
 
 function handleDiscountApplied(discount) {
@@ -2532,6 +3058,16 @@ async function handleCustomerCreated(newCustomer) {
 	showSuccess(__("{0} created and selected", [newCustomer.customer_name]));
 }
 
+// Email verified in the dialog: refresh stale edit/cart customer objects (dialog stays open)
+function handleCustomerVerified({ name, patch }) {
+	editCustomer.value = applyVerificationPatch(editCustomer.value, name, patch);
+	if (cartStore.customer?.name === name) {
+		cartStore.customer = applyVerificationPatch(cartStore.customer, name, patch);
+		// F&F Approved Domains may require a verified email: re-check and re-price.
+		cartStore.recheckFriendsAndFamily?.();
+	}
+}
+
 async function handleCustomerUpdated(updatedCustomer) {
 	cartStore.setCustomer(updatedCustomer);
 	uiStore.showCreateCustomerDialog = false;
@@ -2545,7 +3081,10 @@ async function handleCustomerUpdated(updatedCustomer) {
 
 async function handleRefresh() {
 	try {
-		log.info("Manual refresh initiated (items, customers, stock)");
+		log.info("Manual refresh initiated (items, customers, stock, offers)");
+
+		// The refresh rewrites the offline cache: start the worker again if it gave up
+		await offlineWorker.revive().catch(() => false);
 
 		// Refresh items, customers, and stock in parallel
 		await Promise.all([
@@ -2555,13 +3094,20 @@ async function handleRefresh() {
 			customerSearchStore.loadAllCustomers(shiftStore.profileName, true),
 			// Refresh stock from server (preserves reservations internally)
 			stockStore.refresh(null, shiftStore.profileWarehouse),
+			// F&F Settings may have changed (D-R2-03): ask again and re-price the cart.
+			Promise.resolve(cartStore.recheckFriendsAndFamily?.()).catch(() => {}),
+			// Offers too (D-R4-01): a new or ended offer, and the offline cache rewritten.
+			offersStore
+				.refreshOffers(shiftStore.profileName)
+				.then((fetched) => fetched && cartStore.forceRefreshOffers())
+				.catch(() => {}),
 		]);
 
 		// Refresh cache stats to update "Last Updated" timestamp
 		const stats = await offlineWorker.getCacheStats();
 		itemStore.cacheStats = stats;
 
-		log.success("Manual refresh completed (items, customers, stock)");
+		log.success("Manual refresh completed (items, customers, stock, offers)");
 	} catch (error) {
 		log.error("Manual refresh failed:", error);
 	}
@@ -2651,6 +3197,9 @@ async function handleEditOfflineInvoice(invoice) {
 		}
 
 		cartStore.clearCart();
+		// Not saved for a reload: restored without its edit context (below), paying
+		// would queue a second invoice. The next clearCart() saves carts again.
+		cartStore.suspendCartPersistence();
 
 		const invoiceData = invoice.data;
 
@@ -2706,7 +3255,12 @@ async function handleSyncClick() {
 		return;
 	}
 
-	showSuccess(__("No pending invoices to sync"));
+	if (offlineStore.hasPendingExpenses) {
+		await handleSyncAll();
+		return;
+	}
+
+	showSuccess(__("No pending documents to sync"));
 }
 
 async function handleSyncAll() {
@@ -2726,19 +3280,26 @@ async function handleSyncAll() {
 		if (result.failed > 0 && result.errors && result.errors.length > 0) {
 			const firstError = result.errors[0];
 			const errorContext = parseError(firstError.error);
+			const label =
+				firstError.customer ||
+				firstError.offlineId ||
+				firstError.expenseId ||
+				firstError.invoiceId ||
+				__("document");
 
 			uiStore.showError(
 				errorContext.title,
 				__(
-					"Failed to sync invoice for {0}\n\n${1}\n\nYou can delete this invoice from the offline queue if you don't need it.",
-					[firstError.customer, errorContext.message]
+					"Failed to sync {0}\n\n{1}\n\nYou can review or remove it from the offline queue if needed.",
+					[label, errorContext.message]
 				),
-				errorContext.technicalDetails || __("Invoice ID: {0}", [firstError.invoiceId]),
+				errorContext.technicalDetails ||
+					__("Queue ID: {0}", [firstError.invoiceId || firstError.expenseId || ""]),
 				"sync",
-				{ failedInvoiceId: firstError.invoiceId }
+				{ failedInvoiceId: firstError.invoiceId, failedExpenseId: firstError.expenseId }
 			);
 		} else if (result.failed > 0) {
-			showWarning(__("{0} invoice(s) failed to sync", [result.failed]));
+			showWarning(__("{0} document(s) failed to sync", [result.failed]));
 		}
 	} catch (error) {
 		log.error("Sync error:", error);
@@ -2861,6 +3422,8 @@ function restoreBodyStyles() {
 function handleManagementMenuClick(menuItem) {
 	if (menuItem === "promotions") {
 		showPromotionManagement.value = true;
+	} else if (menuItem === "product-management") {
+		showProductManagement.value = true;
 	} else if (menuItem === "settings") {
 		showPOSSettings.value = true;
 	} else if (menuItem === "invoices") {
@@ -2940,7 +3503,13 @@ function handleViewInvoice(invoice) {
 }
 
 // Centralized print handler - uses printInvoice.js utilities
-async function handlePrintInvoice(invoiceData) {
+/**
+ * @param {object} invoiceData
+ * @param {{printFormat?: string|null, letterhead?: string|null}|null} [profilePrint]
+ *   The print settings of the POS Profile that made this sale, when known: the receipt then opens
+ *   without loading the invoice or the profile first.
+ */
+async function handlePrintInvoice(invoiceData, profilePrint = null) {
 	try {
 		invoiceData = await hydrateLocalOnlyInvoice(invoiceData || {});
 		const offlineSnapshot = uiStore.lastOfflinePrintDoc;
@@ -2967,7 +3536,11 @@ async function handlePrintInvoice(invoiceData) {
 		} else {
 			// If it's just an invoice object with name, fetch and print
 			// printInvoiceByName will automatically fetch the print format from the invoice's POS Profile
-			await printInvoiceByName(invoiceData.name);
+			await printInvoiceByName(
+				invoiceData.name,
+				profilePrint?.printFormat || null,
+				profilePrint?.letterhead || null
+			);
 		}
 	} catch (error) {
 		log.error("Error printing invoice:", error);
@@ -2986,7 +3559,7 @@ function handleLoadDraftFromManagement(draft) {
 }
 
 function handleDeleteDraft(draftId) {
-	draftsStore.deleteDraft(draftId);
+	draftsStore.deleteDraft(draftId, { returnSerials: draftId !== cartStore.currentDraftId });
 }
 
 async function handleWarehouseChanged(newWarehouse) {

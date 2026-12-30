@@ -11,18 +11,63 @@ The fixtures are defined in hooks.py and synced automatically during install/mig
 This module handles post-fixture tasks like setting defaults and clearing cache.
 """
 
+import json
 import logging
 
 import frappe
+from frappe.permissions import setup_custom_perms
 
 # Configure logger
 logger = logging.getLogger(__name__)
+
+
+def preserve_standard_permissions():
+	"""Copy each fixture DocType's standard permissions into Custom DocPerm first.
+
+	Any Custom DocPerm row for a DocType replaces all of its DocType permissions,
+	and the custom_docperm fixture only carries POS Next's own roles (hooks.py
+	filter). Without this, syncing it would leave e.g. Sales Invoice to the
+	POSNext Cashier alone and take it from Accounts User. Runs before the fixture
+	sync (after_install and before_migrate); a DocType that already has Custom
+	DocPerm rows is left as the site has it.
+	"""
+	from frappe.permissions import setup_custom_perms
+
+	path = frappe.get_app_path("pos_next", "fixtures", "custom_docperm.json")
+	for doctype in sorted({row["parent"] for row in frappe.get_file_json(path)}):
+		if frappe.db.exists("DocType", doctype):
+			setup_custom_perms(doctype)
+
+
+def unlock_fixture_role_profiles():
+	"""Clear any queued-job lock left on Role Profile fixtures before sync_fixtures.
+
+	``RoleProfile.on_update`` locks the document while ``update_all_users`` is
+	queued in the background (except during install/test). When ``bench migrate``
+	runs twice without a worker running between runs (e.g., CI or maintenance
+	deployments), the second ``sync_fixtures`` would otherwise fail with
+	``DocumentLockedError``.
+	"""
+	path = frappe.get_app_path("pos_next", "fixtures", "role_profile.json")
+	try:
+		rows = frappe.get_file_json(path) or []
+	except FileNotFoundError:
+		return
+	for row in rows:
+		name = row.get("name") or row.get("role_profile")
+		if name and frappe.db.exists("Role Profile", name):
+			doc = frappe.get_doc("Role Profile", name)
+			if doc.is_locked:
+				doc.unlock()
 
 
 def after_install():
 	"""Hook that runs after app installation"""
 	try:
 		log_message("POS Next: Running post-install setup", level="info")
+
+		# Before sync_fixtures (it runs after this hook)
+		keep_standard_permissions()
 
 		# Setup default print format for POS Profiles
 		setup_default_print_format()
@@ -59,8 +104,41 @@ def after_migrate():
 	except Exception as e:
 		frappe.db.rollback()
 		frappe.log_error(title="POS Next Migration Error", message=frappe.get_traceback())
-		log_message(f"POS Next: Migration error - {str(e)}", level="error")
+		log_message(f"POS Next: Migration error - {e!s}", level="error")
 		raise
+
+
+def fixture_permission_rows() -> list[dict]:
+	"""The rules of the Custom DocPerm fixture."""
+	path = frappe.get_app_path("pos_next", "fixtures", "custom_docperm.json")
+	with open(path) as fixture:
+		return json.load(fixture)
+
+
+def keep_standard_permissions():
+	"""Copy ERPNext's own permissions into Custom DocPerm for every doctype the fixture covers.
+
+	Frappe uses a doctype's Custom DocPerm rows instead of its standard ones, so on a site with no
+	custom permissions for one of them, a fixture row (the cashier's ``select`` on Batch, say) would
+	take the access away from every ERPNext role. Runs before the fixtures on install and on every
+	migrate. A doctype that already has custom permissions is left alone. A fixture row takes the
+	place of the standard rule of the same role and level, as Frappe allows only one of them.
+	"""
+	rows = fixture_permission_rows()
+	for doctype in sorted({row["parent"] for row in rows}):
+		if not setup_custom_perms(doctype):
+			continue
+		for row in rows:
+			if row["parent"] == doctype:
+				frappe.db.delete(
+					"Custom DocPerm",
+					{
+						"parent": doctype,
+						"role": row["role"],
+						"permlevel": row["permlevel"],
+						"if_owner": row["if_owner"],
+					},
+				)
 
 
 def setup_default_print_format(quiet=False):
@@ -95,9 +173,7 @@ def setup_default_print_format(quiet=False):
 						log_message(f"Set default print format for: {profile.name}", level="info", indent=1)
 					updated_count += 1
 				except Exception as e:
-					log_message(
-						f"Error updating POS Profile {profile.name}: {str(e)}", level="error", indent=1
-					)
+					log_message(f"Error updating POS Profile {profile.name}: {e!s}", level="error", indent=1)
 
 			if updated_count > 0 and not quiet:
 				log_message(
@@ -105,7 +181,7 @@ def setup_default_print_format(quiet=False):
 				)
 
 	except Exception as e:
-		log_message(f"Error setting up default print format: {str(e)}", level="error")
+		log_message(f"Error setting up default print format: {e!s}", level="error")
 		frappe.log_error(title="Default Print Format Setup Error", message=frappe.get_traceback())
 
 
