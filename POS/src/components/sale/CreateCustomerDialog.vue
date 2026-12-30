@@ -320,8 +320,10 @@
 									:disabled="emailVerificationLocked"
 								/>
 								<EmailVerificationPanel
-									v-if="showEmailVerification"
+									v-if="showPresaveVerification"
 									ref="verificationPanel"
+									:pre-save="true"
+									:mobile="presaveMobile"
 									class="mt-2"
 									:customer="verificationCustomerName"
 									:email="customerData.email_id"
@@ -488,7 +490,7 @@
 						<button
 							type="button"
 							:class="primaryButtonClass"
-							:disabled="!hasPermission || submitting"
+							:disabled="!hasPermission || submitting || !emailVerifiedForSave"
 							:aria-busy="submitting"
 							data-testid="customer-submit"
 							@click="handleCreate"
@@ -535,7 +537,7 @@ import {
 	fetchVerificationStatus,
 } from "@/utils/customerVerification";
 import { logger } from "@/utils/logger";
-import { Dialog, createResource } from "frappe-ui";
+import { Dialog, call, createResource } from "frappe-ui";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 
 const log = logger.create("CreateCustomerDialog");
@@ -710,6 +712,37 @@ const verificationVerified = computed(() =>
 const verificationVerifiedEmail = computed(
 	() => currentVerification.value.custom_verified_email || ""
 );
+
+/** Email verified in this dialog before saving (lower-case) */
+const presaveVerifiedEmail = ref("");
+const presaveMobile = computed(() => {
+	if (!phoneNumber.value) return "";
+	return selectedCountryCode.value
+		? `${selectedCountryCode.value}-${phoneNumber.value}`
+		: phoneNumber.value;
+});
+const showPresaveVerification = computed(
+	() =>
+		canOfferEmailVerification({
+			switchEnabled: posSettingsStore.customerEmailVerificationEnabled,
+			fnfMember: isEditMode.value && fnfMember.value,
+		}) &&
+		hasRealEmail(
+			customerData.value.email_id ||
+				(isEditMode.value ? savedEmailOverride.value ?? props.customer?.email_id : "")
+		)
+);
+const emailVerifiedForSave = computed(() => {
+	if (!posSettingsStore.customerEmailVerificationEnabled) return true;
+	const email = (customerData.value.email_id || "").trim().toLowerCase();
+	if (!hasRealEmail(email)) return true;
+	if (isOffline()) return true;
+	if (presaveVerifiedEmail.value && presaveVerifiedEmail.value === email) return true;
+	return (
+		verificationVerified.value &&
+		(verificationVerifiedEmail.value || "").trim().toLowerCase() === email
+	);
+});
 
 const requiresSplitCustomerName = computed(() => Boolean(posSettingsStore.requireSplitName));
 
@@ -1050,6 +1083,25 @@ const updateTerritoryFromCountry = () => {
 // API Resources
 // =============================================================================
 
+const applyPresaveVerification = async (data) => {
+	if (!presaveVerifiedEmail.value || !data?.name) return;
+	try {
+		const res = await call("pos_next.api.email_verification.apply_presave_verification", {
+			customer: data.name,
+			pos_profile: props.posProfile || undefined,
+		});
+		const r = res?.message && typeof res.message === "object" ? res.message : res;
+		if (r?.ok) {
+			Object.assign(data, {
+				custom_email_verified: 1,
+				custom_verified_email: r.verified_email,
+			});
+		}
+	} catch (err) {
+		log.error("Failed to record email verification", err);
+	}
+};
+
 const createCustomerResource = createResource({
 	url: "pos_next.api.customers.create_customer",
 	makeParams: () => ({
@@ -1081,6 +1133,7 @@ const createCustomerResource = createResource({
 			return;
 		}
 		showSuccess(__("Customer {0} created successfully", [data.customer_name]));
+		await applyPresaveVerification(data);
 		if (data.external_sync_error) {
 			// Saved in POS, but the external system rejected it: show its message.
 			showError(data.external_sync_error);
@@ -1091,8 +1144,8 @@ const createCustomerResource = createResource({
 			hasRealEmail(data.email_id || customerData.value.email_id) && !isOffline();
 		const offerVerification =
 			realEmail &&
-			(posSettingsStore.customerEmailVerificationEnabled ||
-				(await fetchFnfMembership(data.name, props.posProfile)));
+			!posSettingsStore.customerEmailVerificationEnabled &&
+			(await fetchFnfMembership(data.name, props.posProfile));
 		if (offerVerification) {
 			createdCustomer.value = {
 				...data,
@@ -1140,6 +1193,7 @@ const updateCustomerResource = createResource({
 			return;
 		}
 		showSuccess(__("Customer {0} updated successfully", [data.customer_name]));
+		await applyPresaveVerification(data);
 		if (data.external_sync_error) {
 			// Saved in POS, but the external system rejected or could not apply the change.
 			showError(data.external_sync_error);
@@ -1362,6 +1416,7 @@ const checkPermissions = async () => {
 };
 
 const handleEmailVerified = async ({ verified_email }) => {
+	presaveVerifiedEmail.value = (verified_email || "").trim().toLowerCase();
 	const patch = {
 		custom_email_verified: 1,
 		custom_verified_email: verified_email,
@@ -1456,6 +1511,9 @@ const handleCreate = async () => {
 		return;
 	}
 	if (!validateForm()) return;
+	if (!emailVerifiedForSave.value) {
+		return showError(__("Please verify the email address before saving, or clear the email field."));
+	}
 	if (isEditMode.value && editingCustomerName.value) {
 		await updateCustomerResource.submit();
 		return;
@@ -1571,6 +1629,7 @@ watch(
 		freshVerification.value = null;
 		savedEmailOverride.value = null;
 		saveAndSendPending.value = false;
+		presaveVerifiedEmail.value = "";
 		resetForm();
 	}
 );
