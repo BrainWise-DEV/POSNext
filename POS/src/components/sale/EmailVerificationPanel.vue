@@ -38,8 +38,11 @@
 			<p v-else-if="!emailUsable" class="text-xs text-pos-muted">
 				{{ __("Enter a valid email address.") }}
 			</p>
+			<p v-else-if="preSave && !(mobile || '').trim()" class="text-xs text-pos-muted">
+				{{ __("Enter the mobile number first.") }}
+			</p>
 			<div
-				v-else-if="emailDirty"
+				v-else-if="emailDirty && !preSave"
 				class="flex flex-wrap items-center justify-between gap-2 border-t border-gray-200 pt-2"
 				data-testid="unsaved-msg"
 			>
@@ -159,6 +162,9 @@ const props = defineProps({
 	verified: { type: Boolean, default: false },
 	verifiedEmail: { type: String, default: "" },
 	posProfile: { type: String, default: "" },
+	/** Verify the typed email/phone before the customer is saved */
+	preSave: { type: Boolean, default: false },
+	mobile: { type: String, default: "" },
 });
 
 const emit = defineEmits(["verified", "lock-change", "save-and-send"]);
@@ -174,6 +180,8 @@ const DEFAULT_COOLDOWN = 60;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const SEND_URL = "pos_next.api.email_verification.send_email_otp";
 const VERIFY_URL = "pos_next.api.email_verification.verify_email_otp";
+const PRESAVE_SEND_URL = "pos_next.api.email_verification.send_email_otp_presave";
+const PRESAVE_VERIFY_URL = "pos_next.api.email_verification.verify_email_otp_presave";
 
 const state = ref("idle");
 const returnState = ref("idle");
@@ -213,8 +221,10 @@ const view = computed(() => {
 	return current;
 });
 
-const canSend = computed(
-	() => emailUsable.value && !emailDirty.value && !offline.value && Boolean(props.customer)
+const canSend = computed(() =>
+	props.preSave
+		? emailUsable.value && !offline.value && Boolean((props.mobile || "").trim())
+		: emailUsable.value && !emailDirty.value && !offline.value && Boolean(props.customer)
 );
 const otpComplete = computed(() => /^\d{6}$/.test(otp.value));
 const remainingSeconds = computed(() =>
@@ -299,14 +309,19 @@ async function sendCode() {
 	setState("sending");
 	try {
 		const res = unwrap(
-			await call(SEND_URL, {
-				customer: props.customer,
+			await call(props.preSave ? PRESAVE_SEND_URL : SEND_URL, {
+				customer: props.customer || undefined,
+				mobile_no: props.preSave ? props.mobile : undefined,
 				email: props.email.trim(),
 				pos_profile: props.posProfile || undefined,
 			})
 		);
 		if (res?.ok && res.code === "otp_not_required") {
 			infoMessage.value = messageFrom(res, "");
+			if (props.preSave) {
+				justVerifiedEmail.value = props.email.trim();
+				emit("verified", { customer: props.customer, verified_email: justVerifiedEmail.value });
+			}
 			setState("idle");
 			return;
 		}
@@ -341,8 +356,9 @@ async function verify() {
 	state.value = "verifying";
 	try {
 		const res = unwrap(
-			await call(VERIFY_URL, {
-				customer: props.customer,
+			await call(props.preSave ? PRESAVE_VERIFY_URL : VERIFY_URL, {
+				customer: props.customer || undefined,
+				mobile_no: props.preSave ? props.mobile : undefined,
 				otp: otp.value,
 				email: props.email.trim(),
 				pos_profile: props.posProfile || undefined,

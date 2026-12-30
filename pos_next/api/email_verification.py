@@ -848,3 +848,224 @@ def reset_email_verification_on_email_change(doc, method=None):
 			doc.set(field, 0 if field == "custom_email_verified" else None)
 	elif doc.has_value_changed("email_id"):
 		_clear_pending_codes(doc.name, doc.get("email_id"))
+
+
+# ---------------------------------------------------------------------------
+# Pre-save email verification (verify typed email/phone before Customer save)
+# ---------------------------------------------------------------------------
+
+PRESAVE_TTL = 2 * HOUR
+
+
+def _presave_cache_key(phone, email):
+	return f"pos_next:email_otp:presave:{phone or ''}:{(email or '').strip().lower()}"
+
+
+def _prepare_presave(email, mobile_no, pos_profile, customer=None):
+	if customer and not frappe.db.exists("Customer", customer):
+		customer = None
+
+	if customer:
+		if not frappe.has_permission("Customer", "write", customer):
+			frappe.throw(_("You don't have permission to verify this customer's email"), frappe.PermissionError)
+	elif not frappe.has_permission("Customer", "create"):
+		frappe.throw(_("You don't have permission to create customers"), frappe.PermissionError)
+
+	allowed = is_verification_allowed(customer, pos_profile) if customer else is_feature_enabled(pos_profile)
+	if not allowed:
+		return None, None, None, None, _result(False, "disabled")
+
+	settings = _otp_settings(pos_profile)
+	clean_email = _clean_email(email, pos_profile)
+	if clean_email is None:
+		return None, None, None, None, _result(False, "invalid_email")
+
+	provider = otp.get_active_provider(pos_profile)
+	if provider is None or not _provider_healthy(provider):
+		return None, None, None, None, _result(False, "not_configured")
+
+	phone = None
+	phone_raw = (mobile_no or "").strip()
+	if provider.requires_phone:
+		if not phone_raw:
+			return None, None, None, None, _result(False, "phone_required")
+		phone = normalize_phone(phone_raw, settings.default_phone_country)
+		if not phone:
+			return None, None, None, None, _result(False, "invalid_phone")
+	elif phone_raw:
+		phone = normalize_phone(phone_raw, settings.default_phone_country)
+
+	ctx = otp.OtpContext(customer=customer or "", email=clean_email, phone=phone, pos_profile=pos_profile)
+	rl_key = f"presave:{phone or clean_email.lower()}"
+	return ctx, provider, settings, rl_key, None
+
+
+@frappe.whitelist(methods=["POST"])
+def send_email_otp_presave(
+	email: str | None = None,
+	mobile_no: str | None = None,
+	pos_profile: str | None = None,
+	customer: str | None = None,
+) -> dict:
+	"""Send an OTP for the email/phone typed in the dialog before the Customer is saved."""
+	ensure_desk_user()
+	return _guarded("send", _send_email_otp_presave, email, mobile_no, pos_profile, customer)
+
+
+def _send_email_otp_presave(email, mobile_no, pos_profile, customer):
+	if pos_profile:
+		ensure_pos_user(pos_profile)
+	_require_pos_profile(pos_profile)
+	ctx, provider, settings, rl_key, err = _prepare_presave(email, mobile_no, pos_profile, customer)
+	if err:
+		return err
+
+	with _Lock(_lock_key("presave", rl_key)) as lock:
+		if not lock.acquired:
+			return _result(False, "busy")
+
+		now = time.time()
+		state = _load_state(rl_key)
+		retry_after = _send_gate(state, now, settings)
+		if retry_after:
+			return _rate_limited(retry_after)
+
+		if _email_in_use(ctx.customer or None, ctx.email):
+			return _result(False, "email_in_use")
+
+		result = otp.call_provider(provider.send, ctx)
+		state["sends"].append(now)
+		ok = result.get("ok") is True
+		code = result.get("code")
+
+		if ok and code == "sent":
+			state["attempts"] = 0
+			state["attempts_reset_at"] = now
+			state["code_ttl"] = settings.otp_ttl_seconds
+			_save_state(rl_key, state, settings.otp_ttl_seconds)
+			return _result(
+				True,
+				"sent",
+				_("Verification code sent by email."),
+				expires_in=settings.otp_ttl_seconds,
+				resend_in=max(cint(result.get("retry_after")), settings.otp_resend_cooldown),
+			)
+
+		_save_state(rl_key, state, settings.otp_ttl_seconds)
+
+		if ok and code == "otp_not_required":
+			_cache().set_value(
+				_presave_cache_key(ctx.phone, ctx.email), provider.name, expires_in_sec=PRESAVE_TTL
+			)
+			return _result(
+				True,
+				"otp_not_required",
+				_("No verification code is needed for this email."),
+				otp_required=False,
+			)
+
+		return _failure(result if not ok else {"code": "unavailable"}, "send")
+
+
+@frappe.whitelist(methods=["POST"])
+def verify_email_otp_presave(
+	otp: str | None = None,
+	email: str | None = None,
+	mobile_no: str | None = None,
+	pos_profile: str | None = None,
+	customer: str | None = None,
+) -> dict:
+	"""Verify an OTP for the typed email/phone. Success is cached until the Customer is saved."""
+	ensure_desk_user()
+	code_in = str(otp or "").translate(_ARABIC_DIGITS).strip()
+	return _guarded("verify", _verify_email_otp_presave, code_in, email, mobile_no, pos_profile, customer)
+
+
+def _verify_email_otp_presave(code_in, email, mobile_no, pos_profile, customer):
+	if pos_profile:
+		ensure_pos_user(pos_profile)
+	_require_pos_profile(pos_profile)
+	ctx, provider, settings, rl_key, err = _prepare_presave(email, mobile_no, pos_profile, customer)
+	if err:
+		return err
+
+	if not OTP_RE.match(code_in):
+		return _result(False, "invalid_otp")
+
+	with _Lock(_lock_key("presave", rl_key)) as lock:
+		if not lock.acquired:
+			return _result(False, "busy")
+
+		now = time.time()
+		state = _load_state(rl_key)
+		if state["attempts"] >= MAX_VERIFY_ATTEMPTS:
+			remaining = _code_ttl(state, settings.otp_ttl_seconds) - (now - state["attempts_reset_at"])
+			if remaining <= 0:
+				return _result(False, "expired")
+			return _rate_limited(remaining)
+
+		with _Lock(_email_lock_key(ctx.email), until_transaction_end=True) as email_lock:
+			if not email_lock.acquired:
+				return _result(False, "busy")
+			refused = _locked_email_check(ctx.customer or None, ctx.email)
+			if refused:
+				return refused
+
+			state["attempts"] += 1
+			_save_state(rl_key, state, settings.otp_ttl_seconds)
+
+			result = _call_verify(provider, ctx, code_in)
+
+			if result.get("ok") is True and result.get("code") == "verified":
+				_cache().set_value(
+					_presave_cache_key(ctx.phone, ctx.email), provider.name, expires_in_sec=PRESAVE_TTL
+				)
+				state["attempts"] = 0
+				_save_state(rl_key, state, settings.otp_ttl_seconds)
+				if ctx.customer:
+					saved = (frappe.db.get_value("Customer", ctx.customer, "email_id") or "").strip().lower()
+					if saved == ctx.email.lower():
+						_save_verified(ctx.customer, ctx.email, provider.name)
+						_audit(ctx.customer, "verify", "verified (pre-save)", ctx.email, ctx.phone)
+				return _result(True, "verified", _("Email verified"), verified_email=ctx.email)
+
+		return _failure(result if result.get("ok") is not True else {"code": "unavailable"}, "verify")
+
+
+@frappe.whitelist(methods=["POST"])
+def apply_presave_verification(customer: str, pos_profile: str | None = None) -> dict:
+	"""After save: mark the Customer verified if its saved email/phone was verified before saving."""
+	ensure_desk_user()
+	if pos_profile:
+		ensure_pos_user(pos_profile)
+	if not customer or not frappe.has_permission("Customer", "write", customer):
+		frappe.throw(_("You don't have permission to verify this customer's email"), frappe.PermissionError)
+
+	doc = frappe.db.get_value("Customer", customer, ["email_id", "mobile_no"], as_dict=True)
+	if not doc:
+		return _result(False, "customer_not_found")
+
+	email = _clean_email(doc.get("email_id"), pos_profile)
+	if not email:
+		return _result(False, "invalid_email")
+
+	settings = _otp_settings(pos_profile)
+	phone_raw = (doc.get("mobile_no") or "").strip()
+	phone = normalize_phone(phone_raw, settings.default_phone_country) if phone_raw else None
+
+	# Check cache with normalized phone first, then fallback to email-only key (for providers that don't require phone).
+	cache = _cache()
+	key = _presave_cache_key(phone, email)
+	provider_name = cache.get_value(key)
+	if not provider_name and phone:
+		key = _presave_cache_key(None, email)
+		provider_name = cache.get_value(key)
+	if not provider_name:
+		return _result(False, "not_verified", _("Email was not verified before saving."))
+
+	if not _save_verified(customer, email, str(provider_name)):
+		return _result(False, "verification_not_saved")
+
+	cache.delete_value(key)
+	_audit(customer, "verify", "verified (pre-save)", email, phone)
+	return _result(True, "verified", _("Email verified"), verified_email=email)
