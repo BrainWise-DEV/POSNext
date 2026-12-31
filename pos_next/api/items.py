@@ -1285,6 +1285,56 @@ def _get_bundle_warehouse_availability_bulk(bundle_codes, warehouses):
 	return dict(result)
 
 
+# ===== KCSC Patch 15 - POS get_items fast path (P4) =====
+def _kcsc_fast_items_page(item_columns, extra_joins, where_clause, params, start, limit):
+	"""Same result as the original browse query without on-disk temp tables.
+
+	Returns None on any error so the caller falls back to the original query.
+	"""
+	try:
+		rows = frappe.db.sql(
+			f"""SELECT i.name FROM `tabItem` i {extra_joins}
+			WHERE {where_clause}
+			GROUP BY i.name, i.item_name
+			ORDER BY i.item_name ASC, i.name ASC
+			LIMIT %s OFFSET %s""",
+			(*params, int(limit), int(start)),
+		)
+		names = [r[0] for r in rows]
+		if not names:
+			return []
+		details = {
+			d["item_code"]: d
+			for d in frappe.db.sql(
+				f"SELECT {item_columns} FROM `tabItem` i WHERE i.name IN %(names)s",
+				{"names": names},
+				as_dict=1,
+			)
+		}
+		barcodes = {
+			b[0]: b
+			for b in frappe.db.sql(
+				"""SELECT parent, GROUP_CONCAT(DISTINCT barcode), GROUP_CONCAT(DISTINCT uom)
+				FROM `tabItem Barcode` WHERE parent IN %(names)s GROUP BY parent""",
+				{"names": names},
+			)
+		}
+		items = []
+		for name in names:
+			d = details.get(name)
+			if not d:
+				continue
+			b = barcodes.get(name)
+			d["barcode"] = b[1] if b else None
+			d["barcode_uoms"] = b[2] if b else None
+			items.append(d)
+		return items
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "KCSC get_items fast path error")
+		return None
+# ===== END KCSC Patch 15 =====
+
+
 @frappe.whitelist()
 def get_items(
 	pos_profile,
@@ -1414,7 +1464,12 @@ def get_items(
 		"""
 
 		all_params = params + score_params + [int(limit), int(start)]
-		items = frappe.db.sql(query, tuple(all_params), as_dict=1)
+		# KCSC Patch 15: fast path for browse / sync (no search term)
+		items = None
+		if not (effective_search_term and effective_search_term.strip()):
+			items = _kcsc_fast_items_page(item_columns, extra_joins, where_clause, params, start, limit)
+		if items is None:
+			items = frappe.db.sql(query, tuple(all_params), as_dict=1)
 
 		# Prepare maps for enrichment
 		item_codes = [item["item_code"] for item in items]
