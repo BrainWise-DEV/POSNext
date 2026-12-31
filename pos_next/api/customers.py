@@ -7,6 +7,7 @@ import re
 
 import frappe
 from frappe import _
+from frappe.query_builder import Order
 from frappe.utils import cint
 from frappe.utils.nestedset import get_descendants_of
 
@@ -24,6 +25,10 @@ from pos_next.integrations.registry import (
 from pos_next.utils import validate_pos_profile_access
 
 MAX_CUSTOMERS_LIMIT = 50
+
+# KCSC: the web shop (Magento) creates its customers in bulk with this user, in this group.
+KCSC_WEB_SHOP_USER = "api@kcsc.com.jo"
+KCSC_WEB_SHOP_GROUP = "General"
 
 CUSTOMER_DETAIL_FIELDS = (
 	"name",
@@ -244,6 +249,58 @@ def _search_customers_indexed(
 	return merged[:limit]
 
 
+def _list_pos_customers(
+	base_filters: dict, fields: list[str], limit: int, allowed_groups: list[str], default_customer: str | None
+) -> list[dict]:
+	"""TEMP PATCH (KCSC) - POS customer sync: the POS-relevant customers, last modified first.
+
+	Leaves out the customers the web shop created, unless they are in another group of the
+	profile, are its default customer, or have a POS invoice. Searching still finds all of them.
+	"""
+	meta = frappe.get_meta("Customer")
+	extra = [f for f in ("custom_first_name", "custom_last_name", "custom_customer_id") if meta.has_field(f)]
+	fields = [*fields, *extra, "modified"]
+	groups = [group for group in allowed_groups if group != KCSC_WEB_SHOP_GROUP]
+	or_filters = [["owner", "!=", KCSC_WEB_SHOP_USER]]
+	if groups:
+		or_filters.append(["customer_group", "in", groups])
+	if default_customer:
+		or_filters.append(["name", "=", default_customer])
+
+	options = {"fields": fields, "limit_page_length": limit, "order_by": "modified desc"}
+	rows = frappe.get_list("Customer", filters=base_filters, or_filters=or_filters, **options)
+
+	# Web shop customers who also bought at the POS
+	customer = frappe.qb.DocType("Customer")
+	invoice = frappe.qb.DocType("Sales Invoice")
+	query = (
+		frappe.qb.from_(customer)
+		.inner_join(invoice)
+		.on(invoice.customer == customer.name)
+		.select(customer.name, customer.modified)
+		.distinct()
+		.where((customer.owner == KCSC_WEB_SHOP_USER) & (invoice.is_pos == 1) & (invoice.docstatus < 2))
+		.orderby(customer.modified, order=Order.desc)
+		.limit(limit)
+	)
+	if allowed_groups:
+		query = query.where(customer.customer_group.isin(allowed_groups))
+	if "disabled" in base_filters:
+		query = query.where(customer.disabled == base_filters["disabled"])
+	if "modified" in base_filters:
+		query = query.where(customer.modified >= base_filters["modified"][1])
+	buyers = [row[0] for row in query.run()]
+	if buyers:
+		# get_list again, so that the user's own permissions apply to these too
+		rows += frappe.get_list("Customer", filters={**base_filters, "name": ["in", buyers]}, **options)
+
+	unique = {row.name: row for row in rows}
+	result = sorted(unique.values(), key=lambda row: row.modified, reverse=True)[:limit]
+	for row in result:
+		row.pop("modified")
+	return result
+
+
 @frappe.whitelist()
 def get_customers(search_term="", pos_profile=None, limit=20, modified_since=None):
 	"""
@@ -299,6 +356,10 @@ def get_customers(search_term="", pos_profile=None, limit=20, modified_since=Non
 				fields=fields,
 				limit=customer_limit,
 				calling_code=calling_code,
+			)
+		elif frappe.db.exists("User", KCSC_WEB_SHOP_USER):
+			result = _list_pos_customers(
+				filters, fields, customer_limit, allowed_groups, profile_doc.get("customer")
 			)
 		else:
 			result = frappe.get_list(
