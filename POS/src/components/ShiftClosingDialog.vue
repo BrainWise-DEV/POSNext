@@ -56,7 +56,7 @@
 									{{ __("Duration") }}
 								</div>
 								<div class="text-base md:text-lg font-semibold text-gray-900">
-									{{ getShiftDuration() }}
+									{{ shiftDuration }}
 								</div>
 							</div>
 						</div>
@@ -355,7 +355,7 @@
 									>
 										<span>{{ invoice.customer }}</span>
 										<span class="text-gray-500">{{
-											formatTime(invoice.posting_date)
+											formatTime(invoice.posting_time || invoice.creation)
 										}}</span>
 									</div>
 								</div>
@@ -461,7 +461,7 @@
 											<td
 												class="text-start px-6 py-4 whitespace-nowrap text-sm text-gray-500"
 											>
-												{{ formatTime(invoice.posting_date) }}
+												{{ formatTime(invoice.posting_time || invoice.creation) }}
 											</td>
 											<td class="text-start px-6 py-4 whitespace-nowrap">
 												<span
@@ -1039,6 +1039,33 @@
 						</div>
 					</div>
 
+					<!-- D-R2-18: drafts still open on the shift, before it is closed -->
+					<div
+						v-if="openDrafts && !showSuccessReport"
+						class="rounded-lg bg-amber-50 border border-amber-200 p-3 md:p-4"
+						role="alert"
+						data-testid="shift-open-drafts"
+					>
+						<h4 class="text-xs md:text-sm font-medium text-amber-800">
+							{{ openDrafts.title }}
+						</h4>
+						<p class="text-xs md:text-sm text-amber-700 mt-1">{{ openDrafts.detail }}</p>
+						<ul class="mt-2 space-y-0.5 text-xs md:text-sm text-amber-900">
+							<li
+								v-for="draft in openDrafts.drafts"
+								:key="draft.name"
+								class="flex justify-between gap-2"
+							>
+								<span class="truncate"
+									>{{ draft.name }} · {{ draft.customer_name || draft.customer }}</span
+								>
+								<span class="font-medium" dir="ltr">{{
+									formatCurrency(draft.rounded_total || draft.grand_total)
+								}}</span>
+							</li>
+						</ul>
+					</div>
+
 					<!-- Error Display -->
 					<div
 						v-if="submitResource.error || (errorMessage && !closingDataResource.error)"
@@ -1181,7 +1208,9 @@ import { useFormatters } from "../composables/useFormatters";
 import { useToast } from "../composables/useToast";
 import { usePOSSettingsStore } from "../stores/posSettings";
 import { usePOSShiftStore } from "../stores/posShift";
-import { printEODReport } from "../utils/printEod";
+import { eodPrintFailureMessage, printEODReport } from "../utils/printEod";
+import { computeShiftDurationMs } from "../utils/shiftDuration";
+import { closingShiftPayload, openDraftsNotice } from "../utils/shiftGuards";
 import TranslatedHTML from "./common/TranslatedHTML.vue";
 
 const props = defineProps({
@@ -1205,7 +1234,7 @@ const open = computed({
 
 const { getClosingShiftData, submitClosingShift } = useShift();
 const { formatCurrency, formatQuantity, formatDateTime, formatTime } = useFormatters();
-const { showSuccess, showWarning } = useToast();
+const { showSuccess, showError } = useToast();
 const posSettingsStore = usePOSSettingsStore();
 const { hideExpectedAmount } = storeToRefs(posSettingsStore);
 
@@ -1234,6 +1263,12 @@ watch(open, async (isOpen) => {
 			showIdleWarning.value = true;
 		}, 60_000);
 
+		// Clear any stale closing data from a previous shift before reloading
+		closingData.value = null;
+		showInvoiceDetails.value = false;
+		showSuccessReport.value = false;
+		errorMessage.value = "";
+
 		// Refresh POS settings to get latest hideExpectedAmount value
 		await posSettingsStore.reloadSettings();
 		loadClosingData();
@@ -1245,6 +1280,10 @@ watch(open, async (isOpen) => {
 			clearTimeout(_idleWarningTimer);
 			_idleWarningTimer = null;
 		}
+		closingData.value = null;
+		showInvoiceDetails.value = false;
+		showSuccessReport.value = false;
+		errorMessage.value = "";
 		eodPrintFailed.value = null;
 	}
 });
@@ -1335,7 +1374,7 @@ async function submitClosing() {
 		}
 
 		// Submit to server
-		const result = await submitResource.submit({ closing_shift: closingData.value });
+		const result = await submitResource.submit({ closing_shift: closingShiftPayload(closingData.value) });
 		const closingShiftName = result?.name ?? submitResource.data?.name;
 		if (closingShiftName) {
 			try {
@@ -1343,7 +1382,7 @@ async function submitClosing() {
 				eodPrintFailed.value = null;
 			} catch (err) {
 				console.warn("[eod] print failed", err);
-				showWarning(__("EOD report did not print. Use the Reprint button to retry."));
+				showError(eodPrintFailureMessage(err));
 				eodPrintFailed.value = { closingShiftName };
 				showSuccessReport.value = true;
 				return;
@@ -1380,7 +1419,7 @@ async function retryEodPrint() {
 		closeDialog();
 	} catch (err) {
 		console.warn("[eod] retry print failed", err);
-		showWarning(__("EOD report did not print. Please check QZ Tray and retry."));
+		showError(eodPrintFailureMessage(err));
 	} finally {
 		retryPrintLoading.value = false;
 	}
@@ -1401,6 +1440,8 @@ function closeDialog() {
 }
 
 // UI State Computed Properties
+const openDrafts = computed(() => openDraftsNotice(closingData.value));
+
 const shouldShowSummary = computed(() => !hideExpectedAmount.value || showSuccessReport.value);
 
 const isInEntryMode = computed(() => hideExpectedAmount.value && !showSuccessReport.value);
@@ -1473,10 +1514,19 @@ function sumTransactions(field) {
 	return rows.reduce((sum, r) => sum + Number(r[field] || 0), 0);
 }
 
-// Money actually taken during the shift.
+// Money actually taken during the shift (invoice payments + standalone shift Payment Entries).
 const collectedAmount = computed(() => {
 	if (!closingData.value) return 0;
-	return Number(closingData.value.collected_amount ?? sumTransactions("collected_amount"));
+	if (closingData.value.collected_amount !== undefined && closingData.value.collected_amount !== null) {
+		return Number(closingData.value.collected_amount);
+	}
+	const paymentEntriesTotal = Array.isArray(closingData.value.pos_payments)
+		? closingData.value.pos_payments.reduce(
+				(sum, p) => sum + Number(p.paid_amount || 0),
+				0
+			)
+		: 0;
+	return sumTransactions("collected_amount") + paymentEntriesTotal;
 });
 
 // Invoiced value still owed by customers (credit and partially-paid sales).
@@ -1511,13 +1561,9 @@ function getSalesForPayment(payment) {
 	);
 }
 
-function getShiftDuration() {
-	if (!closingData.value || !closingData.value.period_start_date) return __("N/A");
-
-	// Use the same timezone-safe approach as the header timer
-	const { _initialElapsedMs, _receivedAt } = shiftState.value;
-	const diff = _initialElapsedMs + (Date.now() - (_receivedAt || Date.now()));
-	if (diff < 0) return __("N/A");
+const shiftDuration = computed(() => {
+	const diff = computeShiftDurationMs(closingData.value, shiftState.value);
+	if (diff === null || diff < 0) return __("N/A");
 
 	const days = Math.floor(diff / (1000 * 60 * 60 * 24));
 	const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
@@ -1531,7 +1577,7 @@ function getShiftDuration() {
 		return __("{0}h {1}m", [hours, minutes]);
 	}
 	return __("{0}m", [minutes]);
-}
+});
 
 function getPaymentIcon(method) {
 	const methodLower = method.toLowerCase();

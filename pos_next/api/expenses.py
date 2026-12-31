@@ -23,6 +23,7 @@ from frappe.utils import cint, cstr, flt, getdate, today
 from pos_next.authorization import grants
 from pos_next.authorization.actions.pos_expense import ACTION_VOID_POS_EXPENSE
 from pos_next.authorization.gate import enforce_context
+from pos_next.api.security import ensure_desk_user
 
 EXPENSE_ACCOUNT_PAGE_LENGTH = 50
 
@@ -30,6 +31,7 @@ EXPENSE_ACCOUNT_PAGE_LENGTH = 50
 @frappe.whitelist()
 def get_expense_dialog_data(pos_profile, pos_opening_shift):
 	"""Return expense accounts and payment methods for the expense dialog."""
+	ensure_desk_user()
 	validate_pos_expense_enabled(pos_profile)
 	shift = validate_open_shift(pos_opening_shift, pos_profile)
 
@@ -63,6 +65,7 @@ def get_expense_dialog_data(pos_profile, pos_opening_shift):
 @frappe.whitelist()
 def search_expense_accounts(pos_profile, pos_opening_shift, txt=None):
 	"""Server-side expense account search for the POS dialog."""
+	ensure_desk_user()
 	validate_pos_expense_enabled(pos_profile)
 	shift = validate_open_shift(pos_opening_shift, pos_profile)
 	return get_expense_accounts(shift.company, txt=txt, pos_profile=pos_profile)
@@ -91,6 +94,7 @@ def create_pos_expense(
 	When ``offline_id`` is set, uses Offline Expense Sync reservation/dedup
 	so reconnect retries do not create a second Journal Entry.
 	"""
+	ensure_desk_user()
 	amount = flt(amount)
 	remarks = (remarks or "").strip()
 	expense_account = _coerce_account_name(expense_account)
@@ -160,6 +164,7 @@ def check_offline_expense_synced(offline_id):
 	Submitted (docstatus 1) and cancelled (docstatus 2) Journal Entries are both
 	terminal for a given ``offline_id`` — a resend must not mint a second JE.
 	"""
+	ensure_desk_user()
 	from pos_next.pos_next.doctype.offline_expense_sync.offline_expense_sync import (
 		OfflineExpenseSync,
 	)
@@ -367,6 +372,7 @@ def cancel_pos_expense(journal_entry, pos_opening_shift, pos_profile, authorizat
 	server-side (validated shift, Journal Entry), never from client-supplied values.
 	The grant is released again if the cancel itself fails.
 	"""
+	ensure_desk_user()
 	if not journal_entry:
 		frappe.throw(_("Journal Entry is required"))
 
@@ -421,6 +427,7 @@ def attach_pos_expense_file(journal_entry, pos_opening_shift, pos_profile):
 	File size is capped with ``get_max_file_size()`` before buffering the full body.
 	Idempotent for the same filename + size on the same Journal Entry.
 	"""
+	ensure_desk_user()
 	if not journal_entry:
 		frappe.throw(_("Journal Entry is required"))
 
@@ -864,13 +871,38 @@ def _ensure_account_name(account, label):
 	return account_name
 
 
-def _resolve_payment_account(mode_of_payment, company):
-	"""Return the configured cash/bank account for a mode of payment.
+def _get_company_default_cash_account(company):
+	"""Return Company.default_cash_account only if it is an active, non-group Cash ledger for company."""
+	if not company:
+		return None
 
-	Only uses Mode of Payment Account. POS Payment Method has no default_account
-	field (ERPNext v15), and get_cash_payment_methods already filters modes via
-	that join — so profile fallbacks here can only fire on the misconfig path.
-	Does not fall back to an arbitrary company Cash/Bank ledger.
+	default_cash = frappe.db.get_value("Company", company, "default_cash_account")
+	if not default_cash:
+		return None
+
+	account = frappe.db.get_value(
+		"Account",
+		default_cash,
+		["name", "company", "account_type", "is_group", "disabled"],
+		as_dict=True,
+	)
+	if (
+		account
+		and account.get("company") == company
+		and account.get("account_type") == "Cash"
+		and not cint(account.get("is_group"))
+		and not cint(account.get("disabled"))
+	):
+		return account.get("name")
+	return None
+
+
+def _resolve_payment_account(mode_of_payment, company):
+	"""Return the configured cash account for a mode of payment.
+
+	Uses Mode of Payment Account first; for Cash-type modes without a company
+	override row, falls back to the validated Company.default_cash_account
+	(matching standard ERPNext POS invoice behavior).
 	"""
 	account = frappe.db.get_value(
 		"Mode of Payment Account",
@@ -879,6 +911,12 @@ def _resolve_payment_account(mode_of_payment, company):
 	)
 	if account:
 		return account
+
+	mop_type = frappe.db.get_value("Mode of Payment", mode_of_payment, "type")
+	if mop_type == "Cash":
+		company_cash = _get_company_default_cash_account(company)
+		if company_cash:
+			return company_cash
 
 	frappe.throw(
 		_(
@@ -890,11 +928,36 @@ def _resolve_payment_account(mode_of_payment, company):
 
 
 def get_cash_payment_methods(pos_profile):
-	"""Return POS Profile payment methods whose ledger is a Cash account."""
+	"""Return POS Profile payment methods whose ledger is a Cash account.
+
+	Includes Cash-type modes that rely on Company.default_cash_account when no
+	Mode of Payment Account row is configured for the company.
+	"""
 	from pos_next.api.pos_profile import get_payment_methods
 
 	methods = get_payment_methods(pos_profile) or []
-	return [method for method in methods if (method.get("account_type") or "") == "Cash"]
+	cash_methods = []
+	company_cash_checked = False
+	company_cash_account = None
+
+	for method in methods:
+		account_type = method.get("account_type") or ""
+		if account_type == "Cash":
+			cash_methods.append(method)
+			continue
+
+		if not account_type and (method.get("type") or "") == "Cash":
+			if not company_cash_checked:
+				company = frappe.db.get_value("POS Profile", pos_profile, "company")
+				company_cash_account = _get_company_default_cash_account(company)
+				company_cash_checked = True
+			if company_cash_account:
+				enriched = dict(method)
+				enriched["default_account"] = company_cash_account
+				enriched["account_type"] = "Cash"
+				cash_methods.append(enriched)
+
+	return cash_methods
 
 
 def validate_employee(employee, company):

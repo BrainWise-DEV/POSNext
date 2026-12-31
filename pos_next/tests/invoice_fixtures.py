@@ -176,3 +176,82 @@ def fingerprint(invoice_name: str) -> dict:
 			for e in sle
 		],
 	}
+
+
+def other_connection():
+	"""A second database connection with autocommit: what it writes is committed at once, as another
+	request's would be."""
+	import pymysql
+
+	connection = pymysql.connect(**frappe.db.get_connection_settings())
+	connection.autocommit(True)
+	return connection
+
+
+def remove_committed_sync_rows_after_class(test_class) -> list:
+	"""Names of ``Offline Invoice Sync`` rows another connection committed during a test class.
+
+	Call from ``setUpClass`` BEFORE ``super().setUpClass()``: class cleanups run last-registered
+	first, and Frappe registers its own rollback of the class's data there. Registered earlier, this
+	cleanup runs after that rollback has released the test's locks on those rows, so a test never has
+	to roll back the whole transaction itself. Append a name to the returned list BEFORE inserting it.
+	"""
+	names: list[str] = []
+
+	def delete():
+		if not names:
+			return
+		connection = other_connection()
+		try:
+			with connection.cursor() as cursor:
+				for name in names:
+					cursor.execute("delete from `tabOffline Invoice Sync` where name = %s", (name,))
+		finally:
+			connection.close()
+
+	test_class.addClassCleanup(delete)
+	return names
+
+
+def create_pos_profile(enable_sales_persons: str = "Disabled"):
+	"""A POS Profile with everything a test sale needs (company, warehouse, price list, customer, a
+	Cash mode with an account), created for the test and rolled back with it. Tests use this instead of
+	searching the site for a profile that happens to fit."""
+	from pos_next import test_promotions as promo
+
+	# The site's default company: ERPNext's own "_Test Company" (which the promotion tests prefer) makes
+	# every sale an order of magnitude slower
+	company = frappe.defaults.get_global_default("company") or promo._resolve_company()
+	if not frappe.db.exists("Mode of Payment", "Cash"):
+		frappe.get_doc(
+			{"doctype": "Mode of Payment", "mode_of_payment": "Cash", "type": "Cash", "enabled": 1}
+		).insert(ignore_permissions=True)
+	mode = frappe.get_doc("Mode of Payment", "Cash")
+	if not any(row.company == company for row in mode.accounts):
+		account = (
+			frappe.get_cached_value("Company", company, "default_cash_account")
+			or frappe.db.get_value(
+				"Account", {"company": company, "account_type": "Cash", "is_group": 0}, "name"
+			)
+			or frappe.db.get_value("Account", {"company": company, "is_group": 0}, "name")
+		)
+		mode.append("accounts", {"company": company, "default_account": account})
+		mode.save(ignore_permissions=True)
+
+	promo._ensure_customer()
+	name = promo._ensure_pos_profile(
+		company, promo._resolve_warehouse(company), promo._resolve_price_list(company), "Cash"
+	)
+	settings = frappe.db.get_value("POS Settings", {"pos_profile": name})
+	if settings:
+		frappe.db.set_value("POS Settings", settings, "enable_sales_persons", enable_sales_persons)
+	else:
+		frappe.get_doc(
+			{
+				"doctype": "POS Settings",
+				"pos_profile": name,
+				"enabled": 1,
+				"enable_sales_persons": enable_sales_persons,
+			}
+		).insert(ignore_permissions=True)
+	return frappe.get_doc("POS Profile", name)

@@ -16,7 +16,6 @@
 
 import { useToast } from "@/composables/useToast";
 import {
-	cacheCustomersFromServer,
 	cachePaymentMethodsFromServer,
 	cacheSalesPersonsFromServer,
 	syncOfflineInvoices,
@@ -430,13 +429,9 @@ export const usePOSSyncStore = defineStore("posSync", () => {
 				}
 			}
 
-			// Load customers if cache needs refresh
+			// Customers are searched live on the server and cached in a bounded offline cache
+			// (recent/selected/initial page via customerSearchStore), so do not bulk-preload them here.
 			if (!cacheReady || needsRefresh) {
-				showSuccess(__("Loading customers for offline use..."));
-
-				const customersData = await cacheCustomersFromServer(currentProfile.name);
-				await cacheData([], customersData.customers || []);
-
 				showSuccess(__("Data is ready for offline use"));
 			}
 

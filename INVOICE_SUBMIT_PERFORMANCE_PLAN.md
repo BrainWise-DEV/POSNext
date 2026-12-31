@@ -1,11 +1,11 @@
-# Invoice Submit Performance: status and next steps
+# Invoice Submit Performance: open items and rejected experiments
 
 > **Correction:** the READ COMMITTED recommendation in earlier versions of this file is withdrawn (see 3.1).
 
 Context: a client with large POS invoices and many cashiers hit
 `Invoice Submit: Operation timed out after 60000ms`. It did not reproduce locally.
-This file records what was done, what was measured, what was rejected and why,
-and what is left.
+This file records what was measured, what was rejected and why, and what is left.
+The finished work is listed in `CHANGELOG.md` under 3.0.0.
 
 ## 1. Where the time goes (100-line invoice, one cashier)
 
@@ -14,7 +14,7 @@ and what is left.
 | ~35% | Stock ledger posting on submit (`repost_current_voucher` per item) | No, ERPNext core |
 | ~30% | ERPNext item-detail lookups (`set_missing_item_details`), 2 passes remain | Partly (see 3.3) |
 | ~8% | `apply_offers` (promotion engine) | Yes (see 3.5) |
-| ~8% | `calculate_taxes_and_totals`, 4 runs | Partly (see 3.4) |
+| ~8% | `calculate_taxes_and_totals` | Mostly inherent |
 | rest | inserts, GL, hooks | Mostly inherent |
 
 With many cashiers the limit is not CPU: submits queue on the Sales Invoice naming-series
@@ -22,24 +22,7 @@ row lock (`SELECT ... FOR UPDATE` on `tabSeries`, taken before validate and held
 commit) and on slow item INSERTs that wait on InnoDB gap locks under the default
 `REPEATABLE READ`. Changing the isolation level is NOT a safe fix (see 3.1).
 
-## 2. Done (this branch)
-
-Code:
-- Step timing logs per request (`pos_next/perf.py`): slow calls (`pos_next_slow_submit_ms`,
-  default 5000) go to `sites/<site>/logs/pos_next_perf.log`; `pos_next_perf_log_all` logs all.
-- Commission code: item-master lookups cached per request (~1,200 queries per 100 lines).
-- `submit_invoice` no longer calls `.save()` right before `.submit()` (a full duplicate validate).
-- `update_invoice`: validate skips the repeat of its own item-detail pass
-  (`CustomSalesInvoice.set_missing_values`, one-shot flag). The submit-time validate still runs in full.
-- Idempotent checkout: `client_request_id` (separate from `offline_id`, which relaxes Sales Person
-  rules) makes a retry after a client timeout return the existing invoice. The dedupe lookup does
-  not use `FOR UPDATE` (gap-lock deadlocks).
-- `check_offline_invoice_synced` also returns the invoice totals when the sale exists.
-- Frontend: `SkipIfBusyMutex` (a double-click is dropped, not re-run against a cleared cart);
-  timeout recovery checks the server by key before showing an error; a stale first request can no
-  longer clear a new cart.
-- POS Coupon: `increment_coupon_usage` no longer commits mid-submit (it leaked partial work and could
-  leave the retry key stuck as Pending); atomic UPDATE; counted after the sale is final.
+## 2. Measurement tooling
 
 Measurement tooling (test sites only) was used for every number in this document and has since been
 removed from the repository, because it only ever ran on test sites and creates and deletes data. Its
@@ -47,11 +30,6 @@ last version is in commit `70089575` (`git show 70089575:pos_next/benchmarks/<fi
 (rollback-only benchmark and fingerprint), `concurrent_benchmark.py`, `workload_probe.py`, `gap_lock_probe.py`,
 `race_probe.py`, `lock_timeline.py`, `deadlock_probe.py`, `dup_submit_probe.py`, `desk_vs_pos.py`. References
 to `benchmarks/...` below point at those files.
-
-Measured on a dev site (indicative, loaded machine): single-request time down about 30%, queries
-down about 27%; 100 lines 5.2 s to 3.3 s. POS vs Desk: no meaningful POSNext overhead
-(server save+submit within about +/-5%; POS-only costs are `apply_offers` ~8%, one extra totals pass
-~280 ms at 100 lines, API pre-checks ~50 ms).
 
 ## 3. Next steps (in priority order)
 
@@ -69,15 +47,11 @@ also a stock-accuracy risk, not only an availability one. Keep the default isola
 Locks are per series, so branches stop queuing behind each other. Cashiers on the same series still
 queue. Changes invoice numbering, so needs the client's sign-off.
 
-### 3.3 Skip the submit-time item-detail pass, guarded by a comparison
-~9% of single-request time. `submit_invoice` re-reads items from the client, so skipping blindly would
-trust client data. Skip only when the client's items equal the saved draft's items field for field
-(and the header fields that feed item details match). Needs fingerprint tests including tampered
-payloads. Medium risk.
-
-### 3.4 Remove the explicit `calculate_taxes_and_totals` in `update_invoice` (~4-5%)
-It runs before the stock pre-check and sales-team build. Moving those after the save needs care
-(commission rows depend on net amounts). Verify with the fingerprint scenarios.
+### 3.3 Skip the submit-time item-detail pass
+~9% of single-request time. Since 3.0.0 `submit_invoice` loads the saved draft by name and reads no item
+from the client, so the pass would only repeat what the draft save already did. Skipping it still changes
+when work happens relative to the save's locks (see 3d), so it needs the fingerprint scenarios and a
+concurrency benchmark that counts 1213s. Medium risk.
 
 ### 3.5 `apply_offers` cost (~8% at 100 lines)
 Look at how often the cashier screen calls it per cart change and whether the final pass before
@@ -97,9 +71,9 @@ checkout can reuse the last result.
 
 ### 3.8 Follow-ups found on the way (separate PRs)
 - `decrement_coupon_usage` has the same mid-request `frappe.db.commit()` on the cancel path.
-- 8 existing backend test modules fail on `main` (unchanged by this branch): credit_linked_returns,
-  customers, offers, rename_location_doctypes, pos_coupon, pos_closing_print, no_promotions_import,
-  promotions. The full-app test run also aborts in ERPNext record setup (`_Test Account VAT`).
+- 5 existing backend test modules fail on `main` (checked 2026-11-30, unchanged by the checkout work):
+  customers, rename_location_doctypes, pos_coupon, pos_closing_print, no_promotions_import. The full-app
+  test run also aborts in ERPNext record setup (`_Test Account VAT`).
 - Ruff reports 3 findings on untouched lines (`__future__` import, one `isinstance` tuple, one
   `.format` index in the commission module).
 - `main`'s wallet account belongs to another company, so every submit there logs
@@ -169,9 +143,8 @@ the drafts saved while editing a cart (`draftsStore.saveDraftInvoice`) go to the
 server. Git history has no cart-edit server autosave. If the client sees many `update_invoice` calls per sale
 they either run a different frontend version or are retrying; count them with `pos_next_perf_log_all` (the
 `pos_next_perf.log` has one line per call).
-Real waste found and fixed: every manual retry of the same, unchanged cart created a NEW draft (orphaning the
-previous one, plus another invoice-number lock). Now an unchanged retry reuses its draft; an edited or cleared
-cart gets a new draft and a new key; the server recreates a draft that has vanished instead of failing.
+An unchanged retry reuses its draft; an edited cart gets a new draft, and a cleared cart also gets a new key.
+When a remembered draft was deleted in the meantime, the cashier screen creates it again once.
 
 **`tabSales Team` writes (traced).** A new draft inserts exactly one `tabSales Team` row per sales person, once.
 Editing a draft updates the rows in place (the only `DELETE` is Frappe's no-op delete, see below); submit does
@@ -202,7 +175,7 @@ guards against reintroducing it.
 
 **Where that leaves the 1205s and 1213s.** The two failures are linked: the locks that make a draft wait for a
 submit (1205) are the same locks that keep concurrent submits from deadlocking in the stock ledger (1213). Any
-fix has to shorten how long a submit holds them (see 2 and 3.3), not remove them.
+fix has to shorten how long a submit holds them (see 3.3), not remove them.
 
 ## 3d. Where a submit's time and locks go, and what could be moved (`benchmarks/lock_timeline.py`)
 

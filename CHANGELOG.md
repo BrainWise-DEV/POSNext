@@ -7,6 +7,122 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-11-30
+
+A major version because the checkout API changed and unused server functions were removed.
+Run `bench migrate` and rebuild the POS frontend when upgrading.
+
+### Breaking changes
+- **Checkout API** (#453)
+  - `update_invoice` returns only the draft's name and totals, not the whole document
+  - `submit_invoice` receives the draft's name and loads the draft on the server; invoice fields sent by the client with a draft name are ignored
+  - Offline sync and returns still send a whole cart in one request
+- **Removed server functions** (#453): `cleanup_old_drafts`, `validate_cart_items`, `get_draft_invoices`, `delete_invoice`, `get_invoice_for_return`, `search_invoices_for_return`. None was called by the POS screen
+- **No automatic draft cleanup** (#453): a checkout that fails after its draft was saved leaves a draft Sales Invoice. Review and delete these by hand (Sales Invoice list: Draft, Is POS)
+- **Stock check** (#453): POS Next's own stock check is removed. ERPNext refuses a sale that would make stock negative when the invoice is submitted, unless Stock Settings or the Item allow negative stock
+
+### Added
+- **Checkout reliability** (#448, #449, #453)
+  - One sale per checkout: a retry, a double press or a late request returns the first sale instead of creating a second one (`client_request_id`)
+  - One draft per cart: pressing Pay again on an unchanged cart reuses its draft
+  - A lost connection during payment is remembered and re-checked; a banner reports when the earlier sale went through
+  - Two tabs of the same cashier and shift cannot check out at the same time
+  - Returns of the same invoice are processed one after the other and checked against what was already returned
+  - Step timing log for slow submits (`pos_next_perf.log`)
+- **Expenses in the POS screen** (#318), with a redesigned expense dialog, manager-authorized void and Shift History UI (#389)
+- **Offline batch and serial number selection** (#359)
+- **Coupons limited to specific Items, Item Groups or Brands** (#409)
+- **Friends & Family discount integration** (#439)
+- **Keyboard shortcuts** F4, F8 and F9 (#366), and a faster scanner and keyboard flow with clearer variant, batch and serial pickers (#426)
+- **Cart order setting**: newest item on top (#362)
+- **Sales person and coupon details** on the invoice display and print format (#381)
+- **Arabic translations that take priority in the POS**, and locale-aware dates and money (#424)
+- **Visual refresh**: readable product grid and a layout that fills the screen (#425); clearer cart lines, savings, gifts, coupons, payment and held invoices (#427)
+- **Optional apps** are detected on `/pos` through `window.posnext_app_flags` (#412), following the split of optional modules out of the core app (#360)
+
+### Changed
+- **Permissions** (#453): the checkout runs under the cashier's own permissions; `get_invoice` checks read permission on the invoice
+- **Refunds** (#453): clients send refund amounts as positive numbers; the sign is applied on the server
+- **Manual rate edits** (#453): the audit note is written by the server when the sale is submitted (new hidden field `pos_manual_rate_edits` on Sales Invoice)
+- **Coupon usage** is counted after the sale is final and no longer commits in the middle of a submit (#448)
+- **Sign-in requires HTTPS**, except in developer mode (#428)
+- Staging-only extras brought into develop: customer validation, report filter and a patch fix (#407)
+- README: instructions for installing the dependency apps (#378)
+
+### Fixed
+- **Database lock errors were swallowed during checkout** (#448): a deadlock could return success while the invoice was still a draft with no stock or accounting entries. Lock errors now fail the request and roll everything back
+- **Shift closing**: payments of partially paid invoices are counted in the reconciliation (#361)
+- **Credit**: a linked POS return credit was booked on the wrong invoice; session lock after shift open (#388)
+- **Offers and coupons**
+  - Line-level coupons stack on already discounted lines (#415)
+  - Coupon maximum discount cap is honoured on header coupons (#421)
+  - Same-item free gift is kept when the cart holds exactly the minimum quantity (#420, #429)
+  - Offer re-application loop (#416)
+  - Fixed-amount line discount stays fixed when the quantity changes (#431)
+  - Pricing rules and discounts are cleared for items without a valid promotion (#442)
+  - Stale offer state is cleared and Friends & Family is restored after a buy-X-get-Y offer stops applying (#445)
+  - The edit dialog sends the line's warehouse when checking for an active promotion (#450)
+  - Coupon filter dropdowns show above the overlay (#376)
+- **Cart and screen**
+  - The image of free gift items is shown in the cart (#422)
+  - The till no longer hangs off the bottom of the screen (#380)
+  - Item code settings are reflected in the POS screen (#377)
+  - The demo banner is loaded by its hashed URL (#379)
+- **Product management**: unchanged image paths no longer block saving a product (#371)
+- **POS Profile**: missing `cint` import for the credit sale setting (#373)
+- **Expenses**: the expense cache is not preloaded when POS expenses are disabled (#423)
+- **Translations**: Arabic rows for the new checkout messages (#453)
+
+### Security
+- `cleanup_old_drafts` let any logged-in user delete draft POS invoices without delete permission. It is removed (#453)
+- `get_invoice` returned an invoice to users without read permission and accepted filters in place of a name. Both are fixed (#453)
+- A browser can no longer change the customer, prices, totals or payments of a draft at submission (#453)
+
+### DevOps
+- CI runs on Python 3.11 (#451), the Node LTS and current GitHub actions (#454), pinned to Ubuntu 24.04 (#433), with `apt-get update` before installing the MariaDB client (#410)
+- Test-site-only benchmark tooling removed from the app (#452)
+- vite, vitest and vite-plugin-static-copy bumped to clear 6 Dependabot alerts (#418)
+
+## [2.0.0] - 2026-09-08
+
+### Added
+- **POS Shift History dialog** with filters and CSV export (#186, #357)
+- **POS product management** (#314)
+- Mobile number is mandatory when creating a customer (#336)
+- Coupon validation and customer selection improvements in the coupon dialog (#333)
+
+### Changed
+- Shift closing: payment counts default to 0 instead of empty (#299)
+- CI uses Node 22 (#369)
+
+### Fixed
+- Shift closing total reflects money collected, not invoiced (#312)
+
+## [1.17.0] - 2026-07-21
+
+### Added
+- **Credit sales** in invoice submission (#291) and pay on receivable accounts (#298, #302)
+- **One-time-per-customer offers** with tracking and redemption (#307, #319)
+- **Minimum and maximum discount** for pricing rules and promotional schemes (#329)
+- **Offline receipts** and improved invoice printing (#232)
+- Bank deposit information in the Payments and Cash Control report (#296)
+- Payment mode in the invoice listing (#286)
+- `allow_customer_credit_payment` in the settings (#305)
+- Default customer group and territory resolved from Selling Settings when creating a customer (#282, #284)
+- POS customizations (#297, #303), new hooks and manager desk setup (#290)
+
+### Changed
+- Single-database multi-company isolation removed in favour of ERPNext's own (#262, #270)
+- Permission query conditions updated for several doctypes (#252)
+
+### Fixed
+- POS Profile item scope hardened, with opt-in global items (#246)
+- Available credit is refetched when the dialog opens and no longer double-counted (#247)
+- Duplicate Product Bundle rows in Packed Items during save and submit (#248, #254)
+- Transaction-level promotional schemes apply in the POS, and item discounts are preserved on submit (#257, #263)
+- Date filtering in the Sales vs Shifts report (#189)
+- Customer dialog behaviour (#287) and demo banner 404s (#279)
+
 ## [1.16.0] - 2026-04-01
 
 ### Added
@@ -1115,7 +1231,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Shift management
 - Stock tracking
 
-[Unreleased]: https://github.com/BrainWise-DEV/POSNext/compare/v1.15.0...HEAD
+[Unreleased]: https://github.com/BrainWise-DEV/POSNext/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/BrainWise-DEV/POSNext/compare/v2.0.0...v3.0.0
+[2.0.0]: https://github.com/BrainWise-DEV/POSNext/compare/v1.17.0...v2.0.0
+[1.17.0]: https://github.com/BrainWise-DEV/POSNext/compare/v1.16.0...v1.17.0
+[1.16.0]: https://github.com/BrainWise-DEV/POSNext/compare/v1.15.0...v1.16.0
 [1.15.0]: https://github.com/BrainWise-DEV/POSNext/compare/v1.14.0...v1.15.0
 [1.14.0]: https://github.com/BrainWise-DEV/POSNext/compare/v1.13.0...v1.14.0
 [1.13.0]: https://github.com/BrainWise-DEV/POSNext/compare/v1.12.0...v1.13.0

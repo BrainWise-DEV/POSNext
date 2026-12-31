@@ -620,7 +620,7 @@
 							<div
 								class="mt-auto pt-1 flex items-center justify-between gap-1 min-h-target"
 							>
-								<p class="min-w-0 truncate leading-tight">
+								<p class="min-w-0 truncate leading-tight flex items-center gap-1.5 flex-wrap">
 									<span
 										class="text-[14px] font-semibold text-pos-ink tabular-nums"
 										>{{
@@ -633,6 +633,13 @@
 									>
 										/ {{ item.uom }}</span
 									>
+									<span
+										v-if="isItemMissingPrice(item)"
+										class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800"
+										:title="__('No active price in this POS Profile price list')"
+									>
+										{{ __("No price") }}
+									</span>
 								</p>
 								<!-- Other warehouses: visible affordance (was a hidden long-press) -->
 								<button
@@ -891,6 +898,13 @@
 								<div v-if="isNonDefaultUom(item)" class="text-xs text-gray-500">
 									/ {{ item.uom }}
 								</div>
+								<span
+									v-if="isItemMissingPrice(item)"
+									class="inline-flex items-center mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800"
+									:title="__('No active price in this POS Profile price list')"
+								>
+									{{ __("No price") }}
+								</span>
 							</td>
 							<td class="px-2 sm:px-3 py-2 whitespace-nowrap w-[70px] sm:w-[100px]">
 								<div
@@ -1035,6 +1049,7 @@ import {
 	runWhenIdle,
 } from "@/utils/lowEndOptimizations";
 import { performanceConfig } from "@/utils/performanceConfig";
+import { checkItemPrice, isItemMissingPrice } from "@/utils/priceValidator";
 import { shouldValidateItemStock } from "@/utils/stockValidator";
 
 const props = defineProps({
@@ -1403,6 +1418,25 @@ function getOptimizedClickHandler(item) {
  */
 function selectItem(item, autoAdd = false) {
 	if (!item) return false;
+
+	const priceCheck = checkItemPrice(item, {
+		allowUserToEditRate: settingsStore.allowUserToEditRate,
+	});
+	if (!priceCheck.allowed) {
+		showError(
+			__('"{0}" has no active price in the price list and cannot be sold.', [
+				item.item_name || item.item_code,
+			])
+		);
+		return false;
+	}
+	if (priceCheck.isWarning) {
+		showWarning(
+			__('"{0}" has no active price in the price list. Please set a rate before checkout.', [
+				item.item_name || item.item_code,
+			])
+		);
+	}
 
 	// Early out-of-stock guard — full qty validation happens in cartStore.addItem()
 	if (
