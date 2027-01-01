@@ -1695,6 +1695,16 @@ def get_items_bulk(
 
 		# Bulk enrichment (same as get_items)
 		item_codes = [item["item_code"] for item in items]
+		barcode_map = defaultdict(list)
+		if item_codes:
+			for row in frappe.get_all(
+				"Item Barcode",
+				filters={"parent": ["in", item_codes]},
+				fields=["parent", "barcode", "uom"],
+			):
+				barcode_map[row.parent].append({"barcode": row.barcode, "uom": row.uom})
+		for item in items:
+			item["item_barcode"] = barcode_map[item["item_code"]]
 		conversion_map = defaultdict(dict)
 		uom_map = {}
 

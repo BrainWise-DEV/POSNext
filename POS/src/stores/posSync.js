@@ -98,6 +98,9 @@ export const usePOSSyncStore = defineStore("posSync", () => {
 
 		wasOffline = nowOffline;
 	});
+	if (!isOffline.value) {
+		void syncPending().catch((error) => log.error("Startup auto-sync failed", error));
+	}
 
 	// =========================================================================
 	// COMPUTED

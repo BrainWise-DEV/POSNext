@@ -1,0 +1,10 @@
+{
+  "item_code": "SAMPLE-ITEM",
+  "item_name": "Sample Item",
+  "barcode": "BA018",
+  "barcode_uoms": null,
+  "item_barcode": [
+    { "barcode": "BA018", "uom": null }
+  ],
+  "uom": "Unit"
+}

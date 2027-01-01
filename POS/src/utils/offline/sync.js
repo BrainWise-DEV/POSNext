@@ -5,6 +5,7 @@ import { db, getSetting, setSetting } from "./db";
 import { offlineState } from "./offlineState";
 import { removeOfflineReceiptPayload } from "./offlineReceiptCache";
 import { generateOfflineExpenseId, generateOfflineId, queuedOfflineId } from "./uuid";
+import { createSaleIdentity, verifySaleIdentity } from "./identity";
 
 // Re-export for backwards compatibility
 export { generateOfflineExpenseId, generateOfflineId };
@@ -23,7 +24,10 @@ const SYNC_CONFIG = {
 	MAX_RETRY_COUNT: 3,
 	CLEANUP_AGE_DAYS: 7,
 	PING_TIMEOUT_MS: 3000,
+	LEASE_TTL_MS: 120000,
+	LEASE_RENEW_MS: 5000,
 };
+const SYNC_LEASE_KEY = "offline_invoice_sync_lease";
 
 // Duplicate error patterns to detect already-synced invoices
 const DUPLICATE_ERROR_PATTERNS = ["DUPLICATE_OFFLINE_INVOICE", "already been synced"];
@@ -92,14 +96,18 @@ export const saveOfflineInvoice = async (invoiceData) => {
 	cleanData.offline_id = offlineId;
 
 	// The same cart paid again (a restored cart, Ruling 136 (d)): it is already queued.
-	const existing = await db.invoice_queue.where("offline_id").equals(offlineId).first();
+	const existing = await db.invoice_queue.where("offline_id").startsWith(`${offlineId}-`).first()
+		|| await db.invoice_queue.where("offline_id").equals(offlineId).first();
 	if (existing) {
 		log.info("Invoice already in the offline queue", { offline_id: offlineId });
-		return { success: true, id: existing.id, offline_id: offlineId, duplicate: true };
+		return { success: true, id: existing.id, offline_id: existing.offline_id, duplicate: true };
 	}
+	const identity = createSaleIdentity(cleanData, offlineId);
+	Object.assign(cleanData, identity);
 
 	const id = await db.invoice_queue.add({
-		offline_id: offlineId,
+		offline_id: identity.offline_id,
+		identity_text: identity.identity_text,
 		data: cleanData,
 		timestamp: Date.now(),
 		synced: false,
@@ -109,7 +117,7 @@ export const saveOfflineInvoice = async (invoiceData) => {
 	await updateLocalStock(cleanData.items);
 
 	log.info(`Invoice saved to offline queue`, { offline_id: offlineId });
-	return { success: true, id, offline_id: offlineId };
+	return { success: true, id, offline_id: identity.offline_id };
 };
 
 /**
@@ -135,7 +143,8 @@ export const getOfflineInvoices = async () => {
 export const getOfflineInvoiceByOfflineId = async (offlineId) => {
 	if (!offlineId) return null;
 	try {
-		const row = await db.invoice_queue.where("offline_id").equals(offlineId).first();
+		const row = await db.invoice_queue.where("offline_id").equals(offlineId).first()
+			|| await db.invoice_queue.where("offline_id").startsWith(`${offlineId}-`).first();
 		return row?.data || null;
 	} catch (error) {
 		log.error("Failed to look up offline invoice", { offlineId, error });
@@ -180,13 +189,19 @@ export const deleteOfflineInvoice = async (id) => {
  * @param {string} offlineId - The offline_id to check
  * @returns {Promise<{synced: boolean, sales_invoice?: string}>}
  */
-export const checkOfflineIdSynced = async (offlineId) => {
+export const checkOfflineIdSynced = async (offlineId, invoiceData = {}) => {
 	if (!offlineId) return { synced: false };
+	if (invoiceData.identity_text) {
+		verifySaleIdentity({ offline_id: offlineId, identity_text: invoiceData.identity_text, data: invoiceData });
+	}
 
 	try {
 		const response = await call("pos_next.api.invoices.check_offline_invoice_synced", {
 			offline_id: offlineId,
+			invoice: invoiceData,
+			identity_text: invoiceData.identity_text,
 		});
+		if (response?.synced && !invoiceData.identity_text) return { synced: false, reason: "identity_conflict" };
 		return response || { synced: false };
 	} catch (error) {
 		// If check fails, assume not synced - server will still deduplicate
@@ -227,6 +242,50 @@ const isSyncInProgressError = (error) => {
  */
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const withIndexedDbSyncLease = async (operation) => {
+	const owner = generateOfflineId();
+	const table = db.settings;
+	const claim = async (expected) => db.transaction("rw", table, async () => {
+		const current = await table.get(SYNC_LEASE_KEY);
+		if (current && (!expected || current.owner !== expected.owner || current.renewal !== expected.renewal)) return false;
+		await table.put({ key: SYNC_LEASE_KEY, owner, renewal: 0 });
+		return true;
+	});
+	let current;
+	let unchangedSince = performance.now();
+	while (!(await claim(current && performance.now() - unchangedSince >= SYNC_CONFIG.LEASE_TTL_MS ? current : undefined))) {
+		const latest = await table.get(SYNC_LEASE_KEY);
+		if (!current || latest?.owner !== current.owner || latest?.renewal !== current.renewal) {
+			current = latest;
+			unchangedSince = performance.now();
+		}
+		await sleep(SYNC_CONFIG.LEASE_RENEW_MS);
+	}
+	const timer = setInterval(async () => {
+		try {
+			await db.transaction("rw", table, async () => {
+				const row = await table.get(SYNC_LEASE_KEY);
+				if (row?.owner === owner) await table.put({ ...row, renewal: row.renewal + 1 });
+			});
+		} catch (error) {
+			log.warn("Failed to renew invoice sync lease", error);
+		}
+	}, SYNC_CONFIG.LEASE_RENEW_MS);
+	try {
+		return await operation();
+	} finally {
+		clearInterval(timer);
+		await db.transaction("rw", table, async () => {
+			if ((await table.get(SYNC_LEASE_KEY))?.owner === owner) await table.delete(SYNC_LEASE_KEY);
+		});
+	}
+};
+
+export const withOfflineSyncLease = (operation) =>
+	typeof navigator !== "undefined" && navigator.locks?.request
+		? navigator.locks.request("pos-next-offline-invoice-sync", operation)
+		: withIndexedDbSyncLease(operation);
+
 // ============================================================================
 // SYNC OPERATIONS
 // ============================================================================
@@ -240,9 +299,16 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * @param {string} [offlineId] - pos_offline_<uuid> cache key to evict
  */
 const markInvoiceSynced = async (id, serverInvoice, offlineId) => {
-	await db.invoice_queue.update(id, {
-		synced: true,
-		server_invoice: serverInvoice,
+	await db.transaction("rw", db.invoice_queue, async () => {
+		const current = await db.invoice_queue.get(id);
+		if (!current || current.superseded || (offlineId && current.offline_id !== offlineId)) {
+			throw new Error("OFFLINE_IDENTITY_CONFLICT");
+		}
+		verifySaleIdentity(current);
+		await db.invoice_queue.update(id, {
+			synced: true,
+			server_invoice: serverInvoice,
+		});
 	});
 	if (offlineId) removeOfflineReceiptPayload(offlineId);
 };
@@ -312,10 +378,12 @@ const syncInvoiceToServer = async (invoice, retryCount = 0) => {
 	const IN_PROGRESS_WAIT_MS = 2000; // Wait 2 seconds between retries
 
 	const offlineId = invoice.offline_id || invoice.data?.offline_id;
+	verifySaleIdentity(invoice);
 
 	// Pre-sync deduplication check
 	if (offlineId) {
-		const syncStatus = await checkOfflineIdSynced(offlineId);
+		const syncStatus = await checkOfflineIdSynced(offlineId, invoice.data);
+		if (syncStatus.reason === "identity_conflict") throw new Error("OFFLINE_IDENTITY_CONFLICT");
 		if (syncStatus.synced) {
 			await markInvoiceSynced(invoice.id, syncStatus.sales_invoice, offlineId);
 			log.debug("Invoice already synced, skipping", {
@@ -348,6 +416,7 @@ const syncInvoiceToServer = async (invoice, retryCount = 0) => {
 		});
 
 		if (response.message || response.name) {
+			if (response.duplicate_prevented && !invoice.identity_text) throw new Error("OFFLINE_IDENTITY_CONFLICT");
 			const serverName = response.name || response.message;
 			await markInvoiceSynced(invoice.id, serverName, offlineId);
 			log.success("Invoice synced", {
@@ -389,7 +458,8 @@ export const syncOfflineInvoices = async () => {
 	}
 
 	return await syncMutex.withLock(async () => {
-		const pendingInvoices = await getOfflineInvoices();
+		return withOfflineSyncLease(async () => {
+		const pendingInvoices = (await getOfflineInvoices()).filter((row) => !row.needs_attention);
 
 		if (!pendingInvoices.length) {
 			return { success: 0, failed: 0, skipped: 0, errors: [] };
@@ -410,18 +480,23 @@ export const syncOfflineInvoices = async () => {
 				}
 			} catch (error) {
 				log.error("Failed to sync invoice", { id: invoice.id, error });
+				const errorText = [error?.message, error?.exc, error?.title, error?._server_messages].filter(Boolean).join(" ");
+				if (errorText.includes("OFFLINE_IDENTITY_CONFLICT") || errorText.includes("OFFLINE_IDENTITY_REQUIRED")) {
+					await db.invoice_queue.update(invoice.id, { needs_attention: true, sync_failed: true, error: errorText });
+					result.errors.push({ invoiceId: invoice.id, offlineId: invoice.offline_id, error });
+					result.failed++;
+					continue;
+				}
 
 				// Check for duplicate error from server
 				const { isDuplicate, invoiceName } = checkDuplicateError(error);
 				if (isDuplicate) {
-					await markInvoiceSynced(
-						invoice.id,
-						invoiceName,
-						invoice.offline_id || invoice.data?.offline_id
-					);
-					log.debug("Invoice is duplicate, marked as synced", { id: invoice.id });
-					result.skipped++;
-					continue;
+					const status = await checkOfflineIdSynced(invoice.offline_id || invoice.data?.offline_id, invoice.data);
+					if (status.synced) {
+						await markInvoiceSynced(invoice.id, status.sales_invoice || invoiceName, invoice.offline_id);
+						result.skipped++;
+						continue;
+					}
 				}
 
 				// Handle genuine failure
@@ -452,6 +527,7 @@ export const syncOfflineInvoices = async () => {
 		}
 
 		return result;
+		});
 	}, log.debug.bind(log));
 };
 
