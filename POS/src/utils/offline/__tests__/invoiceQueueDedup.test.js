@@ -26,6 +26,9 @@ vi.mock("@/utils/offline/db", () => {
 		},
 		where(field) {
 			return {
+				startsWith(prefix) {
+					return { first: async () => [...rows.values()].find((r) => r[field]?.startsWith(prefix)) }
+				},
 				equals(value) {
 					return {
 						async first() {
@@ -63,16 +66,16 @@ describe("offline invoice queue: the cart's offline_id is reused", () => {
 
 	it("queues the sale under the cart's offline_id", async () => {
 		const result = await saveOfflineInvoice(invoice({ offline_id: "pos_offline_cart-1" }))
-		expect(result.offline_id).toBe("pos_offline_cart-1")
+		expect(result.offline_id).toMatch(/^pos_offline_cart-1-[0-9a-f]{20}$/)
 		expect(rows.size).toBe(1)
-		expect([...rows.values()][0].data.offline_id).toBe("pos_offline_cart-1")
+		expect([...rows.values()][0].data.offline_id).toBe(result.offline_id)
 	})
 
 	it("a second pay of the same cart returns the queued sale, not a second one", async () => {
 		const first = await saveOfflineInvoice(invoice({ offline_id: "pos_offline_cart-1" }))
 		const again = await saveOfflineInvoice(invoice({ offline_id: "pos_offline_cart-1" }))
 		expect(rows.size).toBe(1)
-		expect(again).toMatchObject({ success: true, id: first.id, offline_id: "pos_offline_cart-1", duplicate: true })
+		expect(again).toMatchObject({ success: true, id: first.id, offline_id: first.offline_id, duplicate: true })
 	})
 
 	it("sales without an offline_id still get their own", async () => {

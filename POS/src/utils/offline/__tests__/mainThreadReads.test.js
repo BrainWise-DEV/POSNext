@@ -9,7 +9,10 @@ vi.mock("../db", () => {
 	const table = (name) => {
 		if (name === "invoice_queue") {
 			return {
-				where: () => ({ equals: (id) => ({ first: async () => queue.rows.find((r) => r.offline_id === id) }) }),
+				where: () => ({
+					equals: (id) => ({ first: async () => queue.rows.find((r) => r.offline_id === id) }),
+					startsWith: (prefix) => ({ first: async () => queue.rows.find((r) => r.offline_id.startsWith(prefix)) }),
+				}),
 				add: async (row) => {
 					if (queue.addFails) {
 						// The worker's add of the same sale committed first

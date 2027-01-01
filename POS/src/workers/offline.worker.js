@@ -19,6 +19,8 @@
 
 import { logger } from "../utils/logger";
 import { queuedOfflineId } from "../utils/offline/uuid";
+import { getCachedBarcodeMappings } from "../utils/offline/barcodeLookup";
+import { createSaleIdentity } from "../utils/offline/identity";
 
 const log = logger.create("OfflineWorker");
 
@@ -223,23 +225,7 @@ function recordMetric(operation, duration, isError = false) {
  * @returns {Array<string>} Normalized barcode array
  */
 function extractBarcodes(item) {
-	// Fast path: already normalized
-	if (Array.isArray(item.barcodes)) return item.barcodes;
-
-	// Single barcode
-	if (item.barcode) return [item.barcode];
-
-	// item_barcode field (various formats)
-	if (item.item_barcode) {
-		if (Array.isArray(item.item_barcode)) {
-			return item.item_barcode
-				.map((b) => (typeof b === "object" ? b.barcode : b))
-				.filter(Boolean);
-		}
-		return [item.item_barcode];
-	}
-
-	return [];
+	return getCachedBarcodeMappings(item).map(({ barcode }) => barcode);
 }
 
 /**
@@ -424,19 +410,23 @@ async function saveOfflineInvoice(invoiceData) {
 		// The cart's offline_id when it has one (Ruling 136 (d)), else a new one
 		const offlineId = queuedOfflineId(invoiceData);
 
-		// Store offline_id in the invoice data for server-side tracking
-		invoiceData.offline_id = offlineId;
+		const cleanData = JSON.parse(JSON.stringify(invoiceData));
+		cleanData.offline_id = offlineId;
 
 		// The same cart paid again (a restored cart): it is already queued.
-		const existing = await db.table("invoice_queue").where("offline_id").equals(offlineId).first();
+		const existing = await db.table("invoice_queue").where("offline_id").startsWith(`${offlineId}-`).first()
+			|| await db.table("invoice_queue").where("offline_id").equals(offlineId).first();
 		if (existing) {
 			log.info(`Invoice already in the offline queue with offline_id: ${offlineId}`);
-			return { success: true, id: existing.id, offline_id: offlineId, duplicate: true };
+			return { success: true, id: existing.id, offline_id: existing.offline_id, duplicate: true };
 		}
 
+		const identity = createSaleIdentity(cleanData, offlineId);
+		Object.assign(cleanData, identity);
 		const id = await db.table("invoice_queue").add({
-			offline_id: offlineId,
-			data: invoiceData,
+			offline_id: identity.offline_id,
+			identity_text: identity.identity_text,
+			data: cleanData,
 			timestamp: Date.now(),
 			synced: false,
 			retry_count: 0,
@@ -448,7 +438,7 @@ async function saveOfflineInvoice(invoiceData) {
 		// 3. Updating stock locally causes NegativeStockError on sync
 
 		log.info(`Invoice saved to offline queue with offline_id: ${offlineId}`);
-		return { success: true, id, offline_id: offlineId };
+		return { success: true, id, offline_id: identity.offline_id };
 	} catch (error) {
 		log.error("Error saving offline invoice", error);
 		throw error;
@@ -535,7 +525,8 @@ async function searchCachedItems(searchTerm = "", limit = 50, offset = 0) {
 			return results;
 		}
 
-		const term = searchTerm.toLowerCase().trim();
+		const barcodeTerm = searchTerm.trim();
+		const term = barcodeTerm.toLowerCase();
 		const searchWords = term.split(/\s+/).filter(Boolean);
 
 		// Optimize: Use indexes for single-word searches
@@ -544,7 +535,7 @@ async function searchCachedItems(searchTerm = "", limit = 50, offset = 0) {
 			const barcodeResults = await db
 				.table("items")
 				.where("barcodes")
-				.equals(term)
+				.equals(barcodeTerm)
 				.filter((item) => !item.disabled)
 				.limit(limit)
 				.toArray();

@@ -107,19 +107,23 @@ export async function queuedInvoiceCount() {
 export async function queueInvoice(invoiceData) {
 	if (!invoiceData?.items?.length) throw new Error("Cannot save empty invoice");
 	const { queuedOfflineId } = await import("./uuid");
+	const { createSaleIdentity } = await import("./identity");
 	const data = JSON.parse(JSON.stringify(invoiceData));
 	const offlineId = queuedOfflineId(data);
 	data.offline_id = offlineId;
 	const queue = db.table("invoice_queue");
 	const queued = async () => {
-		const existing = await queue.where("offline_id").equals(offlineId).first();
-		return existing ? { success: true, id: existing.id, offline_id: offlineId, duplicate: true } : null;
+		const existing = await queue.where("offline_id").startsWith(`${offlineId}-`).first()
+			|| await queue.where("offline_id").equals(offlineId).first();
+		return existing ? { success: true, id: existing.id, offline_id: existing.offline_id, duplicate: true } : null;
 	};
 	const already = await queued();
 	if (already) return already;
+	const identity = createSaleIdentity(data, offlineId);
+	Object.assign(data, identity);
 	try {
-		const id = await queue.add({ offline_id: offlineId, data, timestamp: Date.now(), synced: false, retry_count: 0 });
-		return { success: true, id, offline_id: offlineId };
+		const id = await queue.add({ offline_id: identity.offline_id, identity_text: identity.identity_text, data, timestamp: Date.now(), synced: false, retry_count: 0 });
+		return { success: true, id, offline_id: identity.offline_id };
 	} catch (error) {
 		// The worker queued the same sale as it crashed (unique offline_id): it is queued
 		if (error?.name === "ConstraintError") {

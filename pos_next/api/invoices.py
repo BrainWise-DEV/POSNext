@@ -23,6 +23,7 @@ from frappe.utils import (
 	round_based_on_smallest_currency_fraction,
 )
 
+from pos_next.api.offline_identity import verify_offline_identity
 from pos_next.api.pricing import _max_transaction_pricing_rule_discount, get_offline_price_tolerance_pct
 from pos_next.api.security import ensure_desk_user, ensure_pos_user, is_pos_supervisor
 from pos_next.db_errors import is_lock_error, reraise_if_lock_error
@@ -4530,7 +4531,7 @@ def _key_doctypes(offline_id) -> tuple:
 
 
 @frappe.whitelist()
-def check_offline_invoice_synced(offline_id):
+def check_offline_invoice_synced(offline_id, invoice=None, identity_text=None):
 	"""
 	Check if an offline invoice has already been synced.
 
@@ -4546,6 +4547,12 @@ def check_offline_invoice_synced(offline_id):
 	    totals, in the same shape submit_invoice returns.
 	"""
 	ensure_desk_user()
+	if isinstance(invoice, str):
+		invoice = json.loads(invoice)
+	try:
+		verify_offline_identity(offline_id, identity_text, invoice)
+	except ValueError:
+		return {"synced": False, "reason": "identity_conflict"}
 	from pos_next.pos_next.doctype.offline_invoice_sync.offline_invoice_sync import (
 		OfflineInvoiceSync,
 	)
@@ -4554,6 +4561,8 @@ def check_offline_invoice_synced(offline_id):
 		return _probe_online_key(offline_id)
 
 	result = OfflineInvoiceSync.is_synced(offline_id)
+	if invoice is not None and not identity_text and isinstance(result, dict) and result.get("synced"):
+		return {"synced": False, "reason": "identity_conflict"}
 
 	# Defensive check - ensure result is a dict
 	if not result or not isinstance(result, dict):
@@ -4733,6 +4742,13 @@ def submit_invoice(invoice: str | dict | None = None, data: str | dict | None = 
 		return  # Never reached, but helps type checker
 	if not isinstance(data, dict):
 		data = {}
+	# Bind an offline key to the original request before the invoice allowlist removes
+	# its transport-only identity text. The key itself carries the digest.
+	if invoice.get("offline_id"):
+		try:
+			verify_offline_identity(invoice["offline_id"], invoice.get("identity_text"), invoice)
+		except ValueError as error:
+			frappe.throw(_(str(error)), exc=frappe.ValidationError, title=str(error))
 
 	invoice = _strip_server_managed_fields(invoice)
 	# Before the offline dedup: a refused call must neither reserve an offline_id

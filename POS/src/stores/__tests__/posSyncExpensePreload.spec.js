@@ -38,6 +38,7 @@ vi.mock("@/utils/offline", () => ({
 globalThis.__ = (s) => s;
 
 const { usePOSSyncStore } = await import("../posSync");
+const { syncOfflineInvoices } = await import("@/utils/offline");
 const EXPENSE_METHOD = "pos_next.api.expenses.get_expense_dialog_data";
 
 describe("posSync offline preload: expense dialog data", () => {
@@ -62,5 +63,11 @@ describe("posSync offline preload: expense dialog data", () => {
 		);
 
 		expect(call.mock.calls.map(([method]) => method)).toContain(EXPENSE_METHOD);
+	});
+
+	it("checks pending sales when the store starts online", async () => {
+		syncOfflineInvoices.mockClear();
+		usePOSSyncStore();
+		await vi.waitFor(() => expect(syncOfflineInvoices).toHaveBeenCalledOnce());
 	});
 });
